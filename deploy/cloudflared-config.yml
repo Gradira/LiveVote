@@ -1,0 +1,13 @@
+# Cloudflare Tunnel for the public LiveVote website. Copy to ~/.cloudflared/config.yml and fill in:
+#   <TUNNEL-UUID>  printed by `cloudflared tunnel create livevote` (also: `cloudflared tunnel list`)
+#   <USER>         your Linux user on the Pi
+#   <HOSTNAME>     the public address, e.g. live.example.com
+tunnel: <TUNNEL-UUID>
+credentials-file: /home/<USER>/.cloudflared/<TUNNEL-UUID>.json
+
+ingress:
+  # everything for the site goes to Caddy (page files and /ws for the live data)
+  - hostname: <HOSTNAME>
+    service: http://127.0.0.1:8080
+  # required catch-all: anything else is refused
+  - service: http_status:404

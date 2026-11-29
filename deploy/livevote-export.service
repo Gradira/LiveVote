@@ -1,0 +1,10 @@
+[Unit]
+Description=LiveVote statistics export (daily/weekly/monthly/yearly CSVs, upload with rclone)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@USER@
+WorkingDirectory=@BACKEND_DIR@
+ExecStart=@BACKEND_DIR@/.venv/bin/python -u export_stats.py

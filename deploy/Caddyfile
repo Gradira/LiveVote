@@ -1,0 +1,33 @@
+# Web server for the LiveVote page (install_pi.sh fills in @WEB_DIR@ and copies this to /etc/livevote/Caddyfile).
+#
+# Listens on 127.0.0.1:8080 only: the stream's own Chromium and the Cloudflare tunnel connect here; nothing is
+# reachable from the network directly. HTTPS is done by Cloudflare, so Caddy speaks plain HTTP.
+{
+	admin off
+	auto_https off
+}
+
+:8080 {
+	bind 127.0.0.1
+
+	# WebSocket to the backend, on the same address as the page (the page connects to /ws)
+	@ws path /ws
+	reverse_proxy @ws 127.0.0.1:6789
+
+	# Caching. Cloudflare honours these headers, so after the first visitor the map and flags (~2.5 MB) come from
+	# Cloudflare's cache instead of the home connection. Scripts/styles may change on updates: 5 minutes.
+	@media path /media/*
+	header @media Cache-Control "public, max-age=86400"
+	@code path *.js *.css
+	header @code Cache-Control "public, max-age=300"
+	@page path / /index.html
+	header @page Cache-Control "no-cache"
+
+	encode zstd gzip
+
+	root * @WEB_DIR@
+	# Only the page itself: no directory listings (browse is off by default), no repository or helper files
+	file_server {
+		hide .git .gitignore .idea README.md *.sh *.py videos cached_media tests package.json
+	}
+}

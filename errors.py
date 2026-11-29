@@ -1,2 +1,0 @@
-class InvalidCountry(Exception):
-    pass

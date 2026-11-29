@@ -1,1 +1,31 @@
+# secrets
 .env
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# IDE
+.idea/
+
+# local data / media
+*.db
+*.db-shm
+*.db-wal
+music.mp3
+*.mp4
+*.flv
+*.png
+!banner.png
+videos/
+off_topic/
+
+# old Selenium setup (x86 binaries, unused)
+chromedriver
+geckodriver
+hidden_cursor
+a.py
+exports/
+shorts/**/*.mp4

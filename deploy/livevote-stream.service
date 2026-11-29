@@ -1,0 +1,16 @@
+[Unit]
+Description=LiveVote stream (Xvfb + Chromium + ffmpeg -> YouTube)
+After=livevote-backend.service livevote-web.service network-online.target
+Wants=livevote-backend.service livevote-web.service network-online.target
+
+[Service]
+User=@USER@
+WorkingDirectory=@BACKEND_DIR@
+ExecStart=@BACKEND_DIR@/stream.sh
+Restart=always
+RestartSec=10
+# give the encoder priority over everything else on the Pi
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

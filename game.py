@@ -1,35 +1,39 @@
-from playhouse.shortcuts import model_to_dict
+"""
+Game rules: a chat message becomes a vote, which updates the user's XP and the country's totals and may create
+milestone events. Message parsing is in vote_parser.py, the messages for the page in reports.py.
+"""
+import datetime
+import math
 
-from cache import preset_countries, recalc_cache
-from models import *
-from models.country import rank_countries
-from models.event import get_latest_events, _compute_power_milestones
-from models.user import rank_users
-from models.vote import get_latest_votes
+from peewee import fn
+
+import config
+from cache import recalc_cache
+from models import db, ALL_MODELS, Country, CountryCache, Event, User, Vote
+from models.country import seed_countries
+from models.event import compute_power_milestones
+from reports import gen_vote_report
+from vote_parser import parse_vote
+
+BASE_POINTS = 100   # points per vote, plus the voter's (integer) level
+XP_DECIMALS = 6     # XP is rounded: adding 0.04 repeatedly in floating point drifts (8.999999 instead of 9)
 
 
 class Game:
-    """
-    Basic interface for database interaction
-    Supports usage with the `with` operator
-    """
-
-    def __init__(self, db_name: str = 'livevote') -> None:
-        self.db_name = db_name
+    """Opens the database and prepares tables, countries and caches. Use as a context manager."""
 
     def __enter__(self):
-        # db.init(self.db_name)
         db.connect(reuse_if_open=True)
-
-        # Setup environment
-        print('Preseting countries...')
-        preset_countries()
-        print('Recalculating caches...')
-        recalc_cache()  # refreshing caches...
-        print('Creating tables...')
-        db.create_tables([Setting, CountryCache, Event, User, Country, Vote], safe=True)
-        print('Setup done!')
-
+        # Tables first: seeding and cache rebuilding need them.
+        db.create_tables(ALL_MODELS, safe=True)
+        created = seed_countries()
+        if created:
+            print(f'Seeded {created} countries.')
+        recalc_cache()
+        # repair XP values that drifted before XP was rounded (e.g. 8.9999999 shown as level 8)
+        User.update(leveling=fn.ROUND(User.leveling, XP_DECIMALS)).where(
+            User.leveling != fn.ROUND(User.leveling, XP_DECIMALS)).execute()
+        print('Database ready.')
         return self
 
     def __exit__(self, typ, val, tb):
@@ -37,141 +41,92 @@ class Game:
             db.close()
         return False
 
-    @property
-    def country_data(self) -> dict:
-        return {
-            cc.alpha2: {'votes': cc.votes, 'points': cc.points}
-            for cc in CountryCache.select()
-        }
 
-    @staticmethod
-    def get_country(alpha2: str) -> dict[str, int] | None:
-        try:
-            cc = CountryCache.get(CountryCache.alpha2 == alpha2)
-            return {'votes': cc.votes, 'points': cc.points}
-        except CountryCache.DoesNotExist:
-            return None
+_valid_codes: set[str] | None = None
 
-    def __getitem__(self, item_id):
-        return self.get_country(item_id)
+
+def _is_country(alpha2: str) -> bool:
+    """In-memory check, saves a query for every 2-letter message that isn't a country ("ok", "lol")."""
+    global _valid_codes
+    if _valid_codes is None:
+        _valid_codes = {c for (c,) in Country.select(Country.alpha2).tuples()}
+    return alpha2 in _valid_codes
+
+
+def _in_cooldown(user: User, now: datetime.datetime) -> bool:
+    """Anti-spam: votes faster than VOTE_COOLDOWN seconds after the user's last counted vote are ignored."""
+    return (config.VOTE_COOLDOWN > 0 and user.latest_vote is not None
+            and 0 <= (now - user.latest_vote).total_seconds() < config.VOTE_COOLDOWN)
+
+
+def _update_profile(user: User, author) -> None:
+    """Names and avatars change, so they are refreshed with every vote."""
+    user.username = str(author.name)
+    user.channel_url = str(author.channelUrl)
+    user.image_url = str(author.imageUrl)
+    user.is_mod = bool(author.isChatModerator)
+
+
+def process_chat_message(author, message: str, timestamp: datetime.datetime | None = None) -> dict | None:
+    """
+    Turns one chat message into a Vote. `author` is a pytchat author object (name, channelId, channelUrl, imageUrl,
+    isChatModerator). Returns the update report for the page, or None if the message is not a (counting) vote.
+    """
+    alpha2 = parse_vote(message)
+    if alpha2 is None or not _is_country(alpha2):
+        return None
+    country = Country.select(Country, CountryCache).join(CountryCache).where(Country.alpha2 == alpha2).get()
+    now = timestamp or datetime.datetime.now()
+
+    with db.atomic():
+        user, created = User.get_or_create(user_id=author.channelId, defaults={
+            'username': str(author.name),
+            'channel_url': str(author.channelUrl),
+            'image_url': str(author.imageUrl),
+            'is_mod': bool(author.isChatModerator),
+        })
+        if not created:
+            if _in_cooldown(user, now):
+                return None
+            _update_profile(user, author)
+
+        vote = Vote.create(user=user, country=country, vote_count=1,
+                           points=BASE_POINTS + math.floor(user.leveling or 0), timestamp=now)
+        events = register_vote(vote)  # saves the user
+
+    if vote.redacted:
+        return None
+    return gen_vote_report(vote, events)
+
 
 def register_vote(vote: Vote) -> list[Event]:
-    """
-    Main function to register a vote. Create all Votes directly from the model, then simply call this function.
-    :param vote:
-    :return:
-    """
-
-    created_events: list[Event] = []
-    if vote.user.blocked_until is not None:
-        if not (datetime.datetime.now() > vote.user.blocked_until):  # block has expired
-            vote.redacted = True
-            vote.save()
-        else:
-            vote.user.blocked_until = None
-            vote.user.save()
-
-    # ignore redacted votes
-    if vote.redacted:
-        return created_events
-    user = vote.user  # User instance (peewee ForeignKey -> model instance)
-    country = vote.country  # Country instance
-    cache = country.cache  # CountryCache instance (where votes/points are stored)
-
-    # read old values
-    old_user_level = float(user.leveling or 0)
-    old_user_total_votes = float(user.total_votes or 0)
-    old_user_total_points = float(user.total_points or 0)
-    old_country_votes = int(cache.votes or 0)
-    old_country_points = int(cache.points or 0)
-
-    # compute new values
-    new_user_level = old_user_level + float(vote.xp_gain or 0)
-    new_user_total_votes = old_user_total_votes + float(vote.vote_count or 0)
-    new_user_total_points = old_user_total_points + float(vote.points or 0)
-    new_country_votes = old_country_votes + int(vote.vote_count or 0)
-    new_country_points = old_country_points + int(vote.points or 0)
-
-    """print(old_user_level, new_user_level)
-    print(old_user_total_votes, new_user_total_votes)
-    print(old_user_total_points, new_user_total_points)
-    print(new_country_votes, new_country_votes)
-    print(new_country_points, new_country_points)"""
-
-    # Wrap updates + event creation in transaction to avoid partial updates
+    """Applies a freshly created Vote: checks blocks, updates user and country totals, creates milestone events."""
+    user = vote.user
     with db.atomic():
+        if user.blocked_until is not None:
+            if datetime.datetime.now() < user.blocked_until:  # still blocked: stored, but doesn't count
+                vote.redacted = True
+                vote.save()
+                user.save()
+                return []
+            user.blocked_until = None  # block expired
+
+        cache = vote.country.cache
+        old_level = float(user.leveling or 0)
+        old_points = int(cache.points or 0)
+
+        user.leveling = round(old_level + float(vote.xp_gain or 0), XP_DECIMALS)
+        user.total_votes = float(user.total_votes or 0) + float(vote.vote_count or 0)
+        user.total_points = float(user.total_points or 0) + float(vote.points or 0)
         user.latest_vote = vote.timestamp
-        # persist updated counters
-        user.leveling = new_user_level
-        user.total_votes = new_user_total_votes
-        user.total_points = new_user_total_points
         user.save()
-        cache.votes = new_country_votes
-        cache.points = new_country_points
+
+        cache.votes = int(cache.votes or 0) + int(vote.vote_count or 0)
+        cache.points = old_points + int(vote.points or 0)
         cache.save()
 
-        # --- USER LEVEL MILESTONES ---
-        # example sequence: 10, 100, 1000, ... => base=10, start_power=1
-        user_milestones = _compute_power_milestones(old_user_level, new_user_level, base=10)
-        for m in user_milestones:
-            ev = Event.create(
-                type="user_level_up",
-                user=user,
-                country=None,
-                milestone=m
-            )
-            created_events.append(ev)
-
-        # --- COUNTRY POINTS MILESTONES ---
-        # example: 1_000_000, 10_000_000, ... => base=10, start_power=6
-        country_point_milestones = _compute_power_milestones(old_country_points, new_country_points, base=10, minimum=1000)
-        for m in country_point_milestones:
-            ev = Event.create(
-                type="country_points",
-                user=user,
-                country=country,
-                milestone=m
-            )
-            created_events.append(ev)
-
-        # --- COUNTRY VOTES MILESTONES ---
-        # example: 100, 1000, 10000, ... => base=10, start_power=2
-        """country_vote_milestones = self._compute_power_milestones(old_country_votes, new_country_votes, base=10)
-        for m in country_vote_milestones:
-            ev = Event.create(
-                type="country_votes",
-                user=user,
-                country=country,
-                milestone=m
-            )
-            created_events.append(ev)"""
-
-    return created_events
-
-
-def gen_status_report() -> dict:
-    """
-    Generates status report as dict for clients
-    :return:
-    """
-
-    return to_dict({
-        'type': 'status',
-        'country_ranking': rank_countries(),
-        'user_ranking': rank_users(),
-        'latest_votes': get_latest_votes(),
-        'latest_events': get_latest_events()
-    })
-
-def gen_vote_report(vote: Vote, events: list[Event] = None) -> dict:
-    """
-    Generates vote update report as dict for clients
-    :return:
-    """
-
-    events = events or []
-    return to_dict({
-        'type': 'update',
-        'vote': model_to_dict(vote),
-        'events': [model_to_dict(event) for event in events]
-    })
+        events = [Event.create(type='user_level_up', user=user, country=None, milestone=m)       # level 1, 10, 100..
+                  for m in compute_power_milestones(old_level, user.leveling, base=10)]
+        events += [Event.create(type='country_points', user=user, country=vote.country, milestone=m)  # 1k, 10k..
+                   for m in compute_power_milestones(old_points, cache.points, base=10, minimum=1000)]
+    return events

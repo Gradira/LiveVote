@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly LiveVote statistics export
+
+[Timer]
+# shortly after midnight, when yesterday is complete; Persistent catches up after the Pi was off
+OnCalendar=*-*-* 00:10:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

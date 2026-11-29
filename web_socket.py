@@ -1,130 +1,120 @@
+"""
+WebSocket server feeding the LiveVoteWeb page.
+
+Messages (JSON, server -> client only):
+    {"type": "status", ...}  full state; sent on connect and every STATUS_INTERVAL seconds (self-healing resync)
+    {"type": "update", ...}  one accepted vote plus the milestone events it triggered
+
+Public viewers (connections that came through the Cloudflare tunnel, recognised by its CF-Connecting-IP header) are
+capped at MAX_PUBLIC_VIEWERS; the stream's own local browser is always accepted. The status report is built once and
+shared until something changes, so a wave of reconnecting viewers costs one build, not one per viewer.
+"""
 import asyncio
 import json
-import math
+
 import websockets
-import pytchat
-import datetime
 
-from peewee import DoesNotExist
-
-from game import Game, gen_status_report, register_vote, gen_vote_report
-from models import User, Vote, Country
-from playhouse.shortcuts import model_to_dict
+import config
+from chat import message_text
+from game import process_chat_message
+from reports import gen_status_report
 
 
-class WebsocketClient:
-    def __init__(self, game: Game):
-        self.game = game
-        self.clients = set()
+SERVER_BUSY = 1013  # WebSocket close code "try again later", the page waits longer before reconnecting
 
-    async def notify_clients(self, report: dict) -> None:
+
+def _encode(report: dict) -> str:
+    return json.dumps(report, ensure_ascii=False)  # keep emojis readable
+
+
+def is_public(websocket) -> bool:
+    """True for viewers coming through the Cloudflare tunnel (Cloudflare sets this header on every request)."""
+    request = getattr(websocket, 'request', None)
+    return bool(request and request.headers.get('CF-Connecting-IP'))
+
+
+class WebsocketServer:
+    def __init__(self, queue: asyncio.Queue, host: str = config.WS_HOST, port: int = config.WS_PORT,
+                 status_interval: float = config.STATUS_INTERVAL, max_public: int = config.MAX_PUBLIC_VIEWERS):
+        self.queue = queue
+        self.host = host
+        self.port = port
+        self.status_interval = status_interval
+        self.max_public = max_public
+        self.clients: set = set()
+        self.public: set = set()
+        self._status: str | None = None  # encoded status report, None = stale
+        self._logged_public = 0
+
+    def invalidate_status(self) -> None:
+        self._status = None
+
+    def status_message(self) -> str:
+        """The current status report, encoded. Built at most once per change, shared by all connections."""
+        if self._status is None:
+            self._status = _encode(gen_status_report())
+        return self._status
+
+    def broadcast(self, report: dict | str) -> None:
         if self.clients:
-            msg = json.dumps(report, ensure_ascii=False)  # Important for emojis!
-            disconnected = set()
-            for client in self.clients:
-                try:
-                    await client.send(msg)
-                except:
-                    disconnected.add(client)
-            self.clients.difference_update(disconnected)
+            # websockets.broadcast() never blocks on a slow client and drops dead ones itself
+            websockets.broadcast(self.clients, report if isinstance(report, str) else _encode(report))
+
+    def broadcast_status(self) -> None:
+        """Full resync, e.g. after moderation changed totals."""
+        self.invalidate_status()
+        if self.clients:
+            self.broadcast(self.status_message())
 
     async def handler(self, websocket):
+        public = is_public(websocket)
+        if public and len(self.public) >= self.max_public:
+            await websocket.close(SERVER_BUSY, 'too many viewers, try again later')
+            return
         self.clients.add(websocket)
+        if public:
+            self.public.add(websocket)  # counted, logged once per status interval (see periodic_status_report)
+        else:
+            print(f'Local client connected ({len(self.clients) - len(self.public)} local)')
         try:
-            report = gen_status_report()
-            await websocket.send(json.dumps(report, ensure_ascii=False))
+            await websocket.send(self.status_message())
             await websocket.wait_closed()
         finally:
-            self.clients.remove(websocket)
+            self.clients.discard(websocket)
+            self.public.discard(websocket)
+            if not public:
+                print(f'Local client disconnected ({len(self.clients) - len(self.public)} local)')
 
-    async def _process_message(self, c):
-        msg = c.message.strip()
-        if len(msg) < 2:
-            return
-
-        alpha2 = msg[:2].upper()
-        try:
-            country = Country.get(alpha2=alpha2)
-        except DoesNotExist:
-            print(f'{alpha2} is not a valid country code.')
-            return
-
-        # Force username to Python str and log for debugging
-        username = str(c.author.name)
-        print(f"Received username: {repr(username)}")
-
-        user, created = User.get_or_create(
-            user_id=c.author.channelId,
-            defaults={
-                "username": username,
-                "channel_url": c.author.channelUrl,
-                "image_url": c.author.imageUrl,
-                "is_mod": c.author.isChatModerator,
-            }
-        )
-
-        if not created:
-            # Update values, force str, and log
-            user.username = str(c.author.name)
-            user.channel_url = str(c.author.channelUrl)
-            user.image_url = str(c.author.imageUrl)
-            user.is_mod = c.author.isChatModerator
-            print(f"Saving user: id={user.user_id}, username={repr(user.username)}")
-            user.save()
-        else:
-            print(f"Created user: id={user.user_id}, username={repr(user.username)}")
-
-        vote = Vote.create(
-            user=user,
-            country=country,
-            vote_count=1,
-            points=100 + math.floor(user.leveling),
-            timestamp=datetime.datetime.now(),
-        )
-
-        events = register_vote(vote)
-        await self.notify_clients(gen_vote_report(vote, events))
-
-    async def process_message(self, c, timeout=5):
-        """Does not fry everything if processing fails"""
-        try:
-            await asyncio.wait_for(self._process_message(c), timeout=timeout)
-        except asyncio.TimeoutError:
-            print(f"ERROR: Processing message '{c.message}' by {c.author.name} timed out after {timeout} seconds.")
-            return
-        except Exception as e:
-            print(f"Exception while processing message '{c.message}': {e}")
-            return
-        print(f'Successfully evaluated {c.message} by {c.author.name}')
-
-    async def chat_watcher(self, video_id):
-        """Robustly watches chat, restarts pytchat session if it dies, with logging and auto-retry."""
+    async def process_chat(self):
+        """Consumes chat messages one at a time (keeps DB writes strictly ordered)."""
         while True:
+            c = await self.queue.get()
             try:
-                print("Creating new pytchat session...")
-                chat = pytchat.create(video_id=video_id)
-                while chat.is_alive():
-                    for c in chat.get().sync_items():
-                        asyncio.create_task(self.process_message(c, timeout=5))
-                    await asyncio.sleep(0.3)
-                print("Chat session is no longer alive, restarting in 2 seconds...")
-                await asyncio.sleep(2)
+                report = process_chat_message(c.author, message_text(c))
             except Exception as e:
-                print(f"Exception in chat_watcher: {e}. Restarting in 10 seconds...")
-                await asyncio.sleep(10)
+                print(f'Error while processing message {c.message!r} by {c.author.name}: {type(e).__name__}: {e}')
+                continue
+            if report is not None:
+                print(f'Vote: {c.author.name} -> {report["vote"]["country"]["alpha2"]}')
+                self.invalidate_status()
+                self.broadcast(report)
 
     async def periodic_status_report(self):
         while True:
-            await asyncio.sleep(60)
-            report = gen_status_report()
-            await self.notify_clients(report)
+            await asyncio.sleep(self.status_interval)
+            try:
+                self.broadcast_status()
+            except Exception as e:
+                print(f'Error while building status report: {type(e).__name__}: {e}')
+            if len(self.public) != self._logged_public:
+                self._logged_public = len(self.public)
+                print(f'Public viewers: {self._logged_public}')
+
+    def serve(self):
+        # Viewers never send anything: tiny incoming limits keep a misbehaving client from costing memory.
+        return websockets.serve(self.handler, self.host, self.port, max_size=4096, max_queue=4)
 
     async def run(self):
-        video_id = "hTwVzwT4Yno"
-        server = await websockets.serve(self.handler, "0.0.0.0", 6789)
-
-        asyncio.create_task(self.periodic_status_report())
-        await asyncio.gather(
-            self.chat_watcher(video_id),
-            server.wait_closed(),
-        )
+        async with self.serve():
+            print(f'WebSocket server listening on ws://{self.host}:{self.port}')
+            await asyncio.gather(self.process_chat(), self.periodic_status_report())

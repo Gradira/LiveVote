@@ -1,0 +1,12 @@
+[Unit]
+Description=LiveVote web page (Caddy on 127.0.0.1:8080: page files + /ws to the backend)
+After=network.target
+
+[Service]
+User=@USER@
+ExecStart=/usr/bin/caddy run --config /etc/livevote/Caddyfile --adapter caddyfile
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

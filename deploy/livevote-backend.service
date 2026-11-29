@@ -1,0 +1,15 @@
+[Unit]
+Description=LiveVote backend (YouTube chat -> votes -> WebSocket)
+# time-sync: the Pi has no battery-backed clock, vote timestamps need NTP time
+After=network-online.target time-sync.target mariadb.service
+Wants=network-online.target
+
+[Service]
+User=@USER@
+WorkingDirectory=@BACKEND_DIR@
+ExecStart=@BACKEND_DIR@/.venv/bin/python -u main.py --no-cli
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
