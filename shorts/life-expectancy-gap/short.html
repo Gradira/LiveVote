@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="en" translate="no">
+<head>
+<meta charset="UTF-8">
+<meta name="google" content="notranslate">
+<title>Life expectancy gap: Short</title>
+<style>
+    html, body { margin: 0; width: 1080px; height: 1920px; overflow: hidden; background: #000; }
+    * { box-sizing: border-box; font-family: "Noto Sans", sans-serif; color: #fff; }
+    #stage { position: absolute; inset: 0; background: radial-gradient(ellipse at 50% 0%, #1d2a44 0%, #101318 60%); opacity: 0; }
+
+    .hook { position: absolute; left: 70px; right: 70px; text-align: center; font-weight: 800; line-height: 1.15; opacity: 0; }
+    #hook1 { top: 560px; font-size: 76px; }
+    #hook2 { top: 860px; font-size: 92px; }
+    #hook2 em { font-style: normal; color: #ff5c7a; }
+
+    #header { position: absolute; top: 200px; left: 60px; right: 60px; text-align: center; opacity: 0; }
+    #header h1 { margin: 0; font-size: 58px; font-weight: 800; line-height: 1.15; }
+    #header p { margin: 14px 0 0; font-size: 34px; opacity: .75; }
+
+    /* safe zone: YouTube's buttons cover the right ~150 px, title/channel the bottom ~370 px */
+    .row { position: absolute; left: 40px; right: 150px; height: 104px; display: grid;
+           grid-template-columns: 74px 100px 1fr; align-items: center; column-gap: 20px; opacity: 0; }
+    .rank { font-size: 46px; font-weight: 800; text-align: right; opacity: .9; }
+    .flag { width: 100px; height: 66px; border-radius: 8px; object-fit: cover; box-shadow: 0 4px 14px rgba(0,0,0,.5); }
+    .info { display: grid; grid-template-rows: auto auto; row-gap: 8px; }
+    .nameline { display: flex; align-items: baseline; gap: 16px; white-space: nowrap; }
+    .name { font-size: 38px; font-weight: 700; }
+    .barline { display: flex; align-items: center; gap: 18px; }
+    .bar { height: 30px; border-radius: 15px; background: linear-gradient(90deg, #ff5c7a, #ff9a5c); transform-origin: left center; }
+    .gap { font-size: 38px; font-weight: 800; white-space: nowrap; }
+    .detail { font-size: 24px; opacity: .7; }
+    .row.first .rank, .row.first .gap { color: #ffd34d; }
+
+    #suspense { position: absolute; top: 1420px; left: 0; right: 0; text-align: center; font-size: 64px; font-weight: 800; opacity: 0; }
+    #outro { position: absolute; left: 40px; right: 150px; top: 1390px; text-align: center; opacity: 0; }
+    #outro .world { font-size: 44px; font-weight: 700; }
+    #outro .world b { color: #ffd34d; }
+    #outro .src { font-size: 28px; opacity: .65; margin-top: 18px; }
+    #outro .cta { font-size: 38px; font-weight: 700; margin-top: 22px; }
+</style>
+</head>
+<body>
+<div id="stage">
+    <div id="hook1" class="hook">Women outlive men almost everywhere…</div>
+    <div id="hook2" class="hook">…but in these 10 countries the gap is <em>HUGE</em> 😳</div>
+    <div id="header"><h1>Women outlive men by…</h1><p>life expectancy at birth, 2024</p></div>
+    <div id="rows"></div>
+    <div id="suspense">And #1 is…</div>
+    <div id="outro">
+        <div class="world">World average: <b>+<span id="world-gap"></span> years</b></div>
+        <div class="src">Source: World Bank, World Development Indicators (2024 data)</div>
+        <div class="cta">Follow for more stats 📊</div>
+    </div>
+</div>
+<script>
+// Data embedded by render.sh from data.json (World Bank SP.DYN.LE00.FE.IN / SP.DYN.LE00.MA.IN, year 2024)
+const DATA = /*DATA*/null;
+const NAMES = {RU: 'Russia', VN: 'Vietnam', MD: 'Moldova', PS: 'West Bank & Gaza'};  // readable short names
+const FLAGS = '../../../LiveVoteWeb/media/flags/';
+
+const $ = id => document.getElementById(id);
+const fadeIn = (el, ms = 500, dy = 40) => el.animate(
+    [{opacity: 0, transform: `translateY(${dy}px)`}, {opacity: 1, transform: 'none'}],
+    {duration: ms, easing: 'cubic-bezier(.2,.8,.3,1)', fill: 'forwards'});
+const fadeOut = (el, ms = 400) => el.animate([{opacity: 1}, {opacity: 0}], {duration: ms, fill: 'forwards'});
+const wait = ms => new Promise(r => setTimeout(r, ms));
+
+function buildRows() {
+    const maxGap = Math.max(...DATA.top.map(t => t[4]));
+    DATA.top.forEach(([code, name, women, men, gap], i) => {
+        const rank = i + 1;
+        const row = document.createElement('div');
+        row.className = 'row' + (rank === 1 ? ' first' : '');
+        row.style.top = `${340 + (rank - 1) * 104}px`;
+        row.innerHTML = `
+            <div class="rank">#${rank}</div>
+            <img class="flag" src="${FLAGS}${code}.svg" alt="">
+            <div class="info">
+                <div class="nameline"><span class="name">${NAMES[code] || name}</span>
+                    <span class="detail">♀ ${women.toFixed(1)} · ♂ ${men.toFixed(1)}</span></div>
+                <div class="barline">
+                    <div class="bar" style="width:${Math.round(450 * gap / maxGap)}px"></div>
+                    <div class="gap">+${gap.toFixed(1)} yrs</div>
+                </div>
+            </div>`;
+        $('rows').appendChild(row);
+    });
+}
+
+async function play() {
+    // the hook must be readable in the very first frame: no fade-in
+    $('stage').style.opacity = 1;
+    $('hook1').style.opacity = 1;
+    await wait(2300);
+    fadeIn($('hook2'), 600);
+    await wait(2400);
+    fadeOut($('hook1'), 350); fadeOut($('hook2'), 350);
+    await wait(350);
+    fadeIn($('header'), 500, -30);
+    await wait(500);
+
+    const rows = [...document.querySelectorAll('.row')];
+    for (let rank = 10; rank >= 2; rank--) {          // countdown #10 .. #2
+        const row = rows[rank - 1];
+        row.animate([{opacity: 0, transform: 'translateX(120px)'}, {opacity: 1, transform: 'none'}],
+                    {duration: 500, easing: 'cubic-bezier(.2,.8,.3,1)', fill: 'forwards'});
+        row.querySelector('.bar').animate([{transform: 'scaleX(0)'}, {transform: 'scaleX(1)'}],
+                                          {duration: 900, easing: 'cubic-bezier(.2,.8,.3,1)', fill: 'forwards'});
+        await wait(2000);
+    }
+    fadeIn($('suspense'), 400, 20);
+    await wait(1700);
+    fadeOut($('suspense'), 250);
+    const first = rows[0];
+    first.animate([{opacity: 0, transform: 'scale(1.35)'}, {opacity: 1, transform: 'scale(1)'}],
+                  {duration: 600, easing: 'cubic-bezier(.2,1.4,.4,1)', fill: 'forwards'});
+    first.querySelector('.bar').animate([{transform: 'scaleX(0)'}, {transform: 'scaleX(1)'}],
+                                        {duration: 1000, easing: 'cubic-bezier(.2,.8,.3,1)', fill: 'forwards'});
+    await wait(2800);
+    $('world-gap').textContent = DATA.world[2].toFixed(1);
+    fadeIn($('outro'), 600);
+    await wait(5000);
+    document.title = 'done';  // render.sh stops recording on this
+}
+
+window.addEventListener('load', async () => {
+    buildRows();
+    await document.fonts.ready;
+    await Promise.all([...document.images].map(img => img.decode().catch(() => {})));
+    await wait(800);  // render.sh starts recording on the first non-black frame
+    play();
+});
+</script>
+</body>
+</html>

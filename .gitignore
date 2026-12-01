@@ -36,3 +36,4 @@ admin.log
 .admin_cli_token
 page.override
 logs/
+shorts/**/short.build.html
