@@ -357,7 +357,11 @@ See `.env.example`. Never commit `.env`; it holds the stream key and the databas
 | `STATUS_INTERVAL` | `60` | seconds between full resyncs to the page. Keep it well below 150: the page treats 150 s without data as a dead connection and reconnects |
 | `ADMIN_TOKENS` | | admin panel logins, `name:token` pairs separated by commas (`livevote-admin new-token <name>`) |
 | `ADMIN_LOG` | `admin.log` | audit log of admin actions (one JSON line each) |
+| `LOG_FILE` | `logs/livevote.log` | the log shown in the admin panel (backend and `stream.sh`), see [Logs](#logs) |
+| `LOG_MAX_MB`, `LOG_FILES` | `5`, `5` | rotation: a new file every 5 MB, 5 files kept |
 | `MAINTENANCE_FILE` | `maintenance.flag` | the maintenance switch; read by `stream.sh` and the admin tools |
+| `PAGE_URL` | `http://127.0.0.1:8080/` | the page `stream.sh` shows (also the base for the countdown page) |
+| `PAGE_OVERRIDE_FILE` | `page.override` | switch file: while it holds a local URL, `stream.sh` shows that page instead (`livevote-admin stress`) |
 | `DISCORD_TOKEN`, `DISCORD_ADMIN_IDS`, `DISCORD_GUILD_ID`, `DISCORD_LOG_CHANNEL_ID` | | Discord bot, see "Admin tools" |
 
 The page connects to `ws://<host it was loaded from>:6789`. Override that with `?ws=ws://host:port` in the page URL.
@@ -474,6 +478,25 @@ backend on port 6789 by itself).
 
 When you start `main.py` by hand in a terminal, it also opens the old interactive console (`status`,
 `block <name> [seconds]`, `unblock`, `purge`, `quit`). Under systemd there is no console; use `livevote-admin`.
+
+## Logs
+
+Everything worth knowing when something goes wrong ends up in one log, `logs/livevote.log`, written by the backend
+and `stream.sh`. Search and filter it in the admin panel (**Log** card: words, level, source; live updates; click an
+entry for its details and tracebacks). It is rotated at 5 MB and keeps 5 files.
+
+| Source | What is logged |
+|---|---|
+| `stream` | stream start/stop, maintenance and page switches, browser crashes (with the signal), ffmpeg warnings and restarts |
+| `health` | every 15 min: encoder fps and speed, temperature, load, memory, disk, viewers; at once: encoder too slow or stopped, Pi hot or throttling, disk full |
+| `chat` | following a stream, connection drops and errors, no live stream on the channel |
+| `votes` | a summary per minute (chat messages, counted votes by country, ignored votes) and every ignored vote with its reason (banned, cooldown, paused) |
+| `web` | the stream page connecting, the website being full |
+| `admin`, `discord` | panel logins (and wrong tokens), every admin action, Discord bot problems |
+| `system`, `export` | backend start/stop and crashes, unexpected errors with traceback, the statistics export |
+
+Single counted votes are not logged (they are in the database and under *Latest votes*). Everything is still printed
+to the journal as well: `journalctl -u livevote-backend -u livevote-stream`.
 
 ## Troubleshooting
 

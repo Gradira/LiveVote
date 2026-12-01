@@ -8,6 +8,7 @@ import math
 from peewee import fn
 
 import config
+import eventlog
 from admin import votes_paused
 from cache import recalc_cache
 from models import db, ALL_MODELS, Country, CountryCache, Event, User, Vote
@@ -29,12 +30,11 @@ class Game:
         db.create_tables(ALL_MODELS, safe=True)
         created = seed_countries()
         if created:
-            print(f'Seeded {created} countries.')
+            eventlog.info('system', f'Seeded {created} countries.')
         recalc_cache()
         # repair XP values that drifted before XP was rounded (e.g. 8.9999999 shown as level 8)
         User.update(leveling=fn.ROUND(User.leveling, XP_DECIMALS)).where(
             User.leveling != fn.ROUND(User.leveling, XP_DECIMALS)).execute()
-        print('Database ready.')
         return self
 
     def __exit__(self, typ, val, tb):
@@ -68,15 +68,19 @@ def _update_profile(user: User, author) -> None:
     user.is_mod = bool(author.isChatModerator)
 
 
-def process_chat_message(author, message: str, timestamp: datetime.datetime | None = None) -> dict | None:
+def process_chat_message(author, message: str, timestamp: datetime.datetime | None = None,
+                         ignored=None) -> dict | None:
     """
     Turns one chat message into a Vote. `author` is a pytchat author object (name, channelId, channelUrl, imageUrl,
     isChatModerator). Returns the update report for the page, or None if the message is not a (counting) vote.
+    `ignored(reason, alpha2)` is called for a vote that doesn't count: "paused" (maintenance), "cooldown" or "banned".
     """
+    ignored = ignored or (lambda reason, alpha2: None)
     alpha2 = parse_vote(message)
     if alpha2 is None or not _is_country(alpha2):
         return None
     if votes_paused():  # scheduled maintenance: votes are not counted (and not stored)
+        ignored('paused', alpha2)
         return None
     country = Country.select(Country, CountryCache).join(CountryCache).where(Country.alpha2 == alpha2).get()
     now = timestamp or datetime.datetime.now()
@@ -90,6 +94,7 @@ def process_chat_message(author, message: str, timestamp: datetime.datetime | No
         })
         if not created:
             if _in_cooldown(user, now):
+                ignored('cooldown', alpha2)
                 return None
             _update_profile(user, author)
 
@@ -98,6 +103,7 @@ def process_chat_message(author, message: str, timestamp: datetime.datetime | No
         events = register_vote(vote)  # saves the user
 
     if vote.redacted:
+        ignored('banned', alpha2)
         return None
     return gen_vote_report(vote, events)
 

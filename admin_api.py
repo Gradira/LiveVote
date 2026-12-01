@@ -6,7 +6,8 @@ Admin API: a WebSocket endpoint on the backend's server, path /admin/ws, used by
     2. client: {"id": 1, "cmd": "ban", "user": "...", "duration": "7d", "purge": false, "reason": "..."}
        server: {"id": 1, "ok": true, "result": {...}}                 or {"id": 1, "ok": false, "error": "..."}
 
-Commands: status, search {query}, latest {limit}, banned, log {limit}, ban {user, duration, purge, reason},
+Commands: status, search {query}, latest {limit}, banned, log {limit} (admin actions),
+logs {query, level, source, before, limit} (the log, see eventlog.search), ban {user, duration, purge, reason},
 unban {user}, purge {user}, maintenance {state: on|off|status, reason, until | for, message, pause_votes},
 resync.
 
@@ -18,8 +19,11 @@ import hmac
 import json
 import os
 
+from websockets.exceptions import ConnectionClosed
+
 import admin
 import config
+import eventlog
 from models import Country, User, Vote
 
 AUTH_TIMEOUT_S = 10
@@ -54,6 +58,7 @@ def status_summary(server) -> dict:
     votes = Vote.select().where(Vote.redacted == False).count()
     return {
         **admin.maintenance_status(),
+        'health': getattr(getattr(server, 'health', None), 'latest', None),
         'votes': votes,
         'users': User.select().count(),
         'banned': len(admin.banned_users()),
@@ -77,22 +82,32 @@ class AdminAPI:
         return name
 
     async def handle(self, websocket) -> None:
+        raw_ok = False
         try:
             raw = await asyncio.wait_for(websocket.recv(), AUTH_TIMEOUT_S)
+            raw_ok = True
             name = self._check_token(json.loads(raw).get('auth', ''))
         except (asyncio.TimeoutError, ValueError, AttributeError):
             name = None
         except Exception:
             return  # connection closed before logging in
         if not name:
+            if name is None and raw_ok:
+                eventlog.warn('admin', 'Admin login with a wrong token')
             await asyncio.sleep(FAILED_AUTH_DELAY_S)
             await websocket.close(POLICY_VIOLATION, 'invalid token')
             return
         await websocket.send(json.dumps({'type': 'auth', 'ok': True, 'name': name}))
-        print(f'Admin connected: {name}')
-        async for raw in websocket:
-            reply = self.execute(raw, name)
-            await websocket.send(json.dumps(reply, ensure_ascii=False))
+        if name != CLI_NAME:  # the CLI connects for every single command
+            eventlog.info('admin', f'{name} logged in to the admin panel')
+        try:
+            async for raw in websocket:
+                reply = self.execute(raw, name)
+                await websocket.send(json.dumps(reply, ensure_ascii=False))
+        except ConnectionClosed:
+            pass  # tab closed, laptop asleep, network gone: a normal end, not an error worth a traceback
+        if name != CLI_NAME:
+            eventlog.info('admin', f'{name} left the admin panel')
 
     def execute(self, raw: str, name: str) -> dict:
         try:
@@ -106,7 +121,7 @@ class AdminAPI:
         except admin.AdminError as e:
             return {'id': req_id, 'ok': False, 'error': str(e)}
         except Exception as e:  # never let one bad request kill the connection
-            print(f'Admin command {cmd!r} failed: {type(e).__name__}: {e}')
+            eventlog.error('admin', f'Admin command {cmd!r} failed: {type(e).__name__}: {e}', exc=e)
             return {'id': req_id, 'ok': False, 'error': f'internal error ({type(e).__name__})'}
         if cmd in MUTATING and self.server:
             self.server.broadcast_status()  # show the change on the stream at once
@@ -123,6 +138,13 @@ class AdminAPI:
             return admin.banned_users()
         if cmd == 'log':
             return admin.recent_actions(int(msg.get('limit', 50)))
+        if cmd == 'logs':
+            result = eventlog.search(str(msg.get('query') or ''), str(msg.get('level') or ''),
+                                     str(msg.get('source') or ''), str(msg.get('before') or ''),
+                                     int(msg.get('limit') or 200))
+            if not msg.get('before'):
+                result['counts'] = eventlog.counts(24)
+            return result
         if cmd == 'ban':
             return admin.ban(str(msg.get('user', '')), msg.get('duration'), bool(msg.get('purge')),
                              str(msg.get('reason') or ''), actor)

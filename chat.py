@@ -15,6 +15,7 @@ import urllib.request
 
 import pytchat
 
+import eventlog
 from vote_parser import FLAG_RE
 
 _CANONICAL_RE = re.compile(r'<link rel="canonical" href="https://www\.youtube\.com/watch\?v=([\w-]{11})"')
@@ -72,6 +73,8 @@ class ChatReader:
         # delivers recent history again after a reconnect
         self._seen_order = collections.deque(maxlen=20000)
         self._seen = set()
+        self._connected_to = None  # logged once per video, not on every routine reconnect
+        self.reconnects = 0
 
     def start(self) -> None:
         self._thread.start()
@@ -97,23 +100,30 @@ class ChatReader:
         try:
             video_id = resolve_live_video_id(self.channel)
         except Exception as e:
-            print(f'Could not look up the live stream of {self.channel}: {type(e).__name__}: {e}')
+            eventlog.warn('chat', f'Could not look up the live stream of {self.channel}: {type(e).__name__}: {e}')
             return self.video_id
         if video_id and video_id != self.video_id:
-            print(f'Following live stream {video_id} of channel {self.channel}')
+            eventlog.info('chat', f'Following live stream {video_id} of channel {self.channel}', video_id=video_id)
             self.video_id = video_id
         return video_id or self.video_id
 
     def _run(self) -> None:
+        offline = False
         while not self._stop.is_set():
             chat = None
             video_id = self._current_video_id()
             if not video_id:
-                print(f'No live stream on channel {self.channel}, checking again in 30 seconds...')
+                if not offline:  # once, not every 30 seconds
+                    eventlog.warn('chat', f'No live stream on channel {self.channel}: votes can\'t be read. '
+                                          f'Checking every 30 seconds...')
+                    offline = True
                 self._stop.wait(30)
                 continue
+            offline = False
             try:
-                print(f'Connecting to live chat of video {video_id}...')
+                if video_id != self._connected_to:
+                    eventlog.info('chat', f'Connecting to the live chat of video {video_id}', video_id=video_id)
+                    self._connected_to = video_id
                 # interruptable=False: pytchat would otherwise install a SIGINT handler, which only works on the main thread
                 chat = pytchat.create(video_id=video_id, interruptable=False)
                 while chat.is_alive() and not self._stop.is_set():
@@ -122,14 +132,19 @@ class ChatReader:
                             self.loop.call_soon_threadsafe(self.queue.put_nowait, item)
                     self._stop.wait(self.poll_interval)
                 if not self._stop.is_set():
+                    reason = ''
                     try:
                         chat.raise_for_status()
                     except Exception as e:
-                        print(f'Live chat ended: {type(e).__name__}: {e}')
-                    print('Live chat session closed, reconnecting in 5 seconds...')
+                        reason = f' ({type(e).__name__}: {e})'
+                    # YouTube drops the chat connection many times a day; reconnecting is routine
+                    self.reconnects += 1
+                    eventlog.info('chat', f'Live chat connection dropped{reason}, reconnecting in 5 seconds',
+                                  video_id=video_id)
                     self._stop.wait(5)
             except Exception as e:
-                print(f'Live chat error: {type(e).__name__}: {e}. Reconnecting in 10 seconds...')
+                eventlog.warn('chat', f'Live chat error: {type(e).__name__}: {e}. Reconnecting in 10 seconds',
+                              video_id=video_id)
                 self._stop.wait(10)
             finally:
                 if chat is not None:

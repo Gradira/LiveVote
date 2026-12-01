@@ -29,6 +29,7 @@ from pathlib import Path
 from peewee import fn
 
 import config
+import eventlog
 from models import db, ALL_MODELS, Country, Vote
 
 PERIOD_NAMES = {'daily': 'day', 'weekly': 'week', 'monthly': 'month', 'yearly': 'year'}
@@ -139,21 +140,21 @@ def export(out_dir: Path, until: datetime.date, rebuild: bool = False) -> list[P
             w.writerows(build_rows(countries, sums, start, end))
         tmp.replace(path)  # never leave a half-written file for the upload
         written.append(path)
-    print(f'Exported {len(written)} file(s) to {out_dir}')
+    eventlog.info('export', f'Statistics: exported {len(written)} file(s) to {out_dir}')
     return written
 
 
 def upload(out_dir: Path, remote: str) -> bool:
     """Copies new/changed CSVs to the rclone remote (e.g. "gdrive:LiveVote Stats"). Existing files are skipped."""
     if not shutil.which('rclone'):
-        print('rclone is not installed, skipping the upload.')
+        eventlog.warn('export', 'Statistics: rclone is not installed, skipping the upload')
         return False
     result = subprocess.run(['rclone', 'copy', str(out_dir), remote, '--include', '*/*.csv', '--retries', '5'],
                             capture_output=True, text=True, timeout=1800)
     if result.returncode != 0:
-        print(f'Upload to {remote} failed: {result.stderr.strip()[-500:]}')
+        eventlog.warn('export', f'Statistics: upload to {remote} failed: {result.stderr.strip()[-500:]}')
         return False
-    print(f'Uploaded to {remote}')
+    eventlog.info('export', f'Statistics: uploaded to {remote}')
     return True
 
 

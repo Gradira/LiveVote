@@ -5,7 +5,7 @@ import sys
 from typing import Callable
 
 from reports import gen_status_report
-from models.user import AmbiguousUser, block_user, get_user, purge_user
+import admin
 
 HELP = """Commands:
   status                  print the full status report
@@ -51,37 +51,26 @@ class CLIClient:
                 return
             try:
                 self.execute(cmd, param)
-            except AmbiguousUser as e:
-                print(f'Several users are called "{param}", use the channel id instead: {e}')
+            except admin.AdminError as e:
+                print(e)
             except Exception as e:  # a failing command must not kill the console
                 print(f'Error: {type(e).__name__}: {e}')
 
     def execute(self, cmd: str, param: str) -> None:
         if cmd == 'status':
             print(json.dumps(gen_status_report(), indent=2, ensure_ascii=False))
-        elif cmd == 'block':
+        elif cmd == 'block':  # same actions as livevote-admin / bot / panel, so they land in the audit log
             name, seconds = param, None
             head, _, tail = param.rpartition(' ')
             if head and tail.isdigit():
                 name, seconds = head, int(tail)
-            if name and block_user(user_name=name, block_duration_seconds=seconds):
-                print(f'Blocked {name}' + (f' for {seconds} s.' if seconds else '.'))
-                self.on_change()
-            else:
-                print('Unsuccessful block, or faulty request.')
+            print(admin.ban(name, seconds, actor='console')['message'])
+            self.on_change()
         elif cmd == 'unblock':
-            if param and block_user(user_name=param, block_duration_seconds=False):
-                print(f'Unblocked {param}.')
-                self.on_change()
-            else:
-                print('Unsuccessful at reverting user block, or faulty request.')
+            print(admin.unban(param, actor='console')['message'])
+            self.on_change()
         elif cmd == 'purge':
-            user = get_user(user_name=param) if param else None
-            if user is None:
-                print('User not found.')
-                return
-            count = purge_user(user)
-            print(f'Removed {count} votes of {user.username} ({user.user_id}).')
+            print(admin.purge(param, actor='console')['message'])
             self.on_change()
         elif cmd == 'help':
             print(HELP)

@@ -24,12 +24,13 @@
 # preset "veryfast" fits on a Pi 5; if --test reports speed < 1.0x, see "Tuning" in README.md.
 
 set -uo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 
 # Read settings from .env WITHOUT executing it: `source .env` ran the file as bash code, so a `$` or backtick in
 # e.g. DB_PASSWD was expanded/executed. Only the keys below are read; real environment variables take precedence.
 STREAM_KEYS="YT_STREAM_KEY PAGE_URL WIDTH HEIGHT FPS OUTPUT_SIZE X264_PRESET VIDEO_BITRATE AUDIO_BITRATE MUSIC
-             MUSIC_VOLUME DISPLAY_NUM RTMP_URL EXTRA_CHROMIUM_FLAGS CHROMIUM BANNER MAINTENANCE_FILE PAGE_OVERRIDE_FILE"
+             MUSIC_VOLUME DISPLAY_NUM RTMP_URL EXTRA_CHROMIUM_FLAGS CHROMIUM BANNER MAINTENANCE_FILE PAGE_OVERRIDE_FILE
+             LOG_FILE"
 load_env() {
     [ -f .env ] || return 0
     local line key value
@@ -66,6 +67,27 @@ RTMP_URL="${RTMP_URL:-rtmp://a.rtmp.youtube.com/live2}"
 EXTRA_CHROMIUM_FLAGS="${EXTRA_CHROMIUM_FLAGS:-}"
 MAINTENANCE_FILE="${MAINTENANCE_FILE:-maintenance.flag}"   # relative paths: relative to this directory
 PAGE_OVERRIDE_FILE="${PAGE_OVERRIDE_FILE:-page.override}"
+LOG_FILE="${LOG_FILE:-logs/livevote.log}"
+
+# log LEVEL MESSAGE: prints the message (journal) and appends it to the backend's log file (eventlog.py), shown in the
+# admin panel. Same JSON layout as eventlog.py writes it; the backend rotates the file.
+mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null
+log() {
+    local level="$1" msg
+    shift
+    msg="$*"
+    echo "$msg"  # stdout: the browser loop silences its stderr
+    msg="${msg//\\/\\\\}"
+    msg="${msg//\"/\\\"}"
+    msg="${msg//[$'\001'-$'\037']/}"
+    # bash built-ins only, no `date` or `tr`: on `systemctl stop` the stop signal also hits every child process, which
+    # would cut the "Stream stopping" line short. (EPOCHREALTIME uses the locale's decimal separator, "," in German.)
+    local now="$EPOCHREALTIME" ts
+    TZ=UTC printf -v ts '%(%Y-%m-%dT%H:%M:%S)T' "${now%[.,]*}"
+    printf '{"t":"%s.%sZ","lvl":"%s","src":"stream","msg":"%s"}\n' "$ts" "${now: -6:3}" "$level" "$msg" \
+        >> "$LOG_FILE" 2>/dev/null
+}
+
 # ffmpeg's live fps/speed for monitor.py: one tiny file in RAM, overwritten twice a second (no SD card writes)
 PROGRESS_FILE="/dev/shm/livevote-ffmpeg-progress"
 
@@ -75,18 +97,18 @@ to_kbit() {
         if (u == "M" || u == "m") n *= 1000; else if (u != "k" && u != "K" && n > 100000) n /= 1000;
         if (n < 100) exit 1; printf "%d", n }'
 }
-VIDEO_KBIT="$(to_kbit "$VIDEO_BITRATE")" || { echo "Error: invalid VIDEO_BITRATE '$VIDEO_BITRATE' (e.g. 4000k)" >&2; exit 1; }
+VIDEO_KBIT="$(to_kbit "$VIDEO_BITRATE")" || { log error "Not streaming: invalid VIDEO_BITRATE '$VIDEO_BITRATE' (e.g. 4000k)"; exit 1; }
 
 TEST_MODE=0
 [ "${1:-}" = "--test" ] && TEST_MODE=1
 
 if [ $TEST_MODE = 0 ] && [ -z "${YT_STREAM_KEY:-}" ]; then
-    echo "Error: YT_STREAM_KEY is not set in .env (or run ./stream.sh --test)" >&2
+    log error "Not streaming: YT_STREAM_KEY is not set in .env (or run ./stream.sh --test)"
     exit 1
 fi
 
 for cmd in Xvfb ffmpeg; do
-    command -v "$cmd" >/dev/null || { echo "Error: $cmd is not installed (see install_pi.sh)" >&2; exit 1; }
+    command -v "$cmd" >/dev/null || { log error "Not streaming: $cmd is not installed (see install_pi.sh)"; exit 1; }
 done
 # CHROMIUM=/path/to/browser to choose one; Google Chrome works too (handy for testing on a PC).
 # On Debian / Raspberry Pi OS the chromium program itself is used, not the /usr/bin/chromium wrapper: the wrapper adds
@@ -94,7 +116,7 @@ done
 # every change of the constantly animating page) and GPU rasterization settings that don't apply inside Xvfb.
 CHROMIUM="${CHROMIUM:-$( [ -x /usr/lib/chromium/chromium ] && echo /usr/lib/chromium/chromium ||
     command -v chromium || command -v chromium-browser || command -v google-chrome || true)}"
-[ -n "$CHROMIUM" ] || { echo "Error: chromium is not installed (see install_pi.sh)" >&2; exit 1; }
+[ -n "$CHROMIUM" ] || { log error "Not streaming: chromium is not installed (see install_pi.sh)"; exit 1; }
 
 export DISPLAY=":${DISPLAY_NUM}"
 # Chromium must draw into Xvfb: started from a desktop session it otherwise picks Wayland and opens its window there
@@ -107,7 +129,7 @@ BROWSER_LOOP=""
 
 cleanup() {
     trap - EXIT INT TERM
-    echo "Stopping..."
+    log info "Stream stopping"
     # 1. The browser restart loop first, with SIGKILL: bash postpones a trapped SIGTERM until the running Chromium
     #    exits, so a TERMed loop could outlive this script and keep relaunching Chromium (observed in testing).
     #    (disown first: otherwise bash prints a "Killed" notice with the loop's whole source code)
@@ -139,26 +161,26 @@ SOCKET="/tmp/.X11-unix/X${DISPLAY_NUM}"
 if [ -f "$LOCK" ]; then
     owner="$(tr -cd '0-9' < "$LOCK")"
     if [ -n "$owner" ] && [ -d "/proc/$owner" ]; then
-        echo "Error: display $DISPLAY is in use by process $owner (another stream.sh?). Set DISPLAY_NUM." >&2
+        log error "Not streaming: display $DISPLAY is in use by process $owner (another stream.sh?). Set DISPLAY_NUM."
         exit 1
     fi
-    echo "Removing stale X lock of display $DISPLAY"
+    log info "Removing stale X lock of display $DISPLAY"
     rm -f "$LOCK" "$SOCKET"
 fi
 
 Xvfb "$DISPLAY" -screen 0 "${WIDTH}x${HEIGHT}x24" -nolisten tcp -ac &
 XVFB_PID=$!
-PIDS+=($XVFB_PID)
+PIDS+=("$XVFB_PID")
 for _ in $(seq 50); do [ -S "$SOCKET" ] && break; kill -0 $XVFB_PID 2>/dev/null || break; sleep 0.1; done
 if ! [ -S "$SOCKET" ] || ! kill -0 $XVFB_PID 2>/dev/null; then
-    echo "Error: Xvfb did not start" >&2
+    log error "Not streaming: Xvfb (the virtual screen) did not start"
     exit 1
 fi
 
 # Without its screen nothing can recover: if Xvfb dies, stop everything (systemd then restarts the whole pipeline).
 (
     while kill -0 $XVFB_PID 2>/dev/null; do sleep 5; done
-    echo "Xvfb died, stopping the stream (systemd restarts it)" >&2
+    log error "Xvfb (the virtual screen) died, stopping the stream (systemd restarts it)"
     kill -TERM $$
 ) &
 PIDS+=($!)
@@ -173,7 +195,7 @@ if [ -f "$BANNER" ] && command -v display >/dev/null; then
     display -window root -resize "${WIDTH}x${HEIGHT}!" "$BANNER" || true
     echo "Fallback picture: $BANNER"
 else
-    echo "Note: no fallback picture ($BANNER missing or imagemagick not installed): the screen is black while the browser restarts."
+    log warn "No fallback picture ($BANNER missing or imagemagick not installed): the stream is black while the browser restarts"
 fi
 
 # --- 2. browser ----------------------------------------------------------------------------------------------------
@@ -218,22 +240,22 @@ for _ in $(seq 60); do curl -sf -o /dev/null "$PAGE_URL" && break; sleep 1; done
     }
     while true; do
         if [ "$(maintenance_state)" = banner ]; then
-            echo "Maintenance mode: browser stopped, streaming the fallback picture (until $MAINTENANCE_FILE is removed)"
+            log info "Maintenance mode: browser stopped, streaming the fallback picture"
             while [ "$(maintenance_state)" = banner ]; do sleep 1; done
-            echo "Maintenance mode ended, starting the browser"
+            log info "Maintenance mode ended, starting the browser"
         fi
         # Only start the browser when the page answers: Chromium shows its "site can't be reached" page forever if
         # the web server is down at that moment (no retry in kiosk mode). Meanwhile the stream shows the banner.
         url="$(page_url)"
-        [ "$url" != "$PAGE_URL" ] && echo "Page override: showing $url"
+        if [ "$url" != "$PAGE_URL" ]; then log info "Showing $url"; else log info "Showing the live page"; fi
         waited=0
         until [ "$(maintenance_state)" = banner ] || [ "$(page_url)" != "$url" ] || curl -sf -o /dev/null --max-time 5 "$url"; do
-            [ $waited = 0 ] && echo "Page not reachable at $url, showing the fallback picture until it is..."
+            [ $waited = 0 ] && log warn "Page not reachable at $url (web server down?), showing the fallback picture until it is"
             waited=1
             sleep 3
         done
         [ "$(maintenance_state)" = banner ] || [ "$(page_url)" != "$url" ] && continue
-        [ $waited = 1 ] && echo "Page reachable again, starting the browser"
+        [ $waited = 1 ] && log info "Page reachable again, starting the browser"
         sep='?'; [[ "$url" == *\?* ]] && sep='&'
         # fresh profile on every start: no "restore pages?" prompt or half-written state after a crash
         rm -rf "$PROFILE_DIR" && mkdir -p "$PROFILE_DIR"
@@ -261,8 +283,11 @@ for _ in $(seq 60); do curl -sf -o /dev/null "$PAGE_URL" && break; sleep 1; done
             sleep 1
         done
         wait "$browser" 2>/dev/null
+        code=$?
         [ "$(maintenance_state)" = banner ] || [ "$(page_url)" != "$url" ] && continue
-        echo "Chromium exited, restarting in 2 seconds..."
+        how="code $code"
+        [ "$code" -gt 128 ] && how="killed by SIG$(kill -l $((code - 128)) 2>/dev/null || echo $((code - 128)))"
+        log warn "Browser exited unexpectedly ($how), restarting in 2 seconds (the stream shows the fallback picture)"
         sleep 2
     done
 ) &
@@ -274,7 +299,7 @@ sleep 5  # let the page connect and render once
 if [ -f "$MUSIC" ]; then
     AUDIO_IN=(-thread_queue_size 1024 -stream_loop -1 -re -i "$MUSIC")
 else
-    echo "No $MUSIC found, streaming silence (YouTube requires an audio track)."
+    log warn "No $MUSIC found, streaming silence (YouTube requires an audio track)"
     AUDIO_IN=(-f lavfi -i "anullsrc=channel_layout=stereo:sample_rate=44100")
 fi
 
@@ -305,8 +330,34 @@ progress_writer() {
     done
 }
 
+# ffmpeg's warnings and errors into the log. A message that repeats (the same apart from numbers) is logged once a
+# minute with a count, so a stuck warning can't flood the log.
+ffmpeg_messages() {
+    local line key last="" repeats=0 since=0
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        [ -z "$line" ] && continue
+        # harmless on every start: x11grab only delivers frames once encoding runs
+        [[ "$line" == *"not enough frames to estimate rate"* ]] && continue
+        key="${line//[0-9]/#}"
+        if [ "$key" = "$last" ] && [ $((SECONDS - since)) -lt 60 ]; then
+            repeats=$((repeats + 1))
+            continue
+        fi
+        [ $repeats -gt 0 ] && log warn "ffmpeg: the previous message repeated $repeats more times"
+        log warn "ffmpeg: $line"
+        last="$key"; since=$SECONDS; repeats=0
+    done
+    [ $repeats -gt 0 ] && log warn "ffmpeg: the previous message repeated $repeats more times"
+}
+
 run_ffmpeg() {
-    ffmpeg -nostdin -hide_banner -loglevel warning -stats -progress pipe:1 \
+    # -nostats: the progress line goes to progress_writer only (with -stats it ended up in the journal as one
+    # unreadable line of tens of kilobytes every few minutes); warnings and errors go to the log via ffmpeg_messages
+    local stats=(-nostats)
+    # --test: the live progress line on the terminal (watch speed=), nothing in the log
+    [ $TEST_MODE = 1 ] && stats=(-stats)
+    ffmpeg -nostdin -hide_banner -loglevel warning "${stats[@]}" -progress pipe:1 \
         -thread_queue_size 1024 -f x11grab -draw_mouse 0 -framerate "$FPS" \
         -video_size "${WIDTH}x${HEIGHT}" -i "${DISPLAY}.0+0,0" \
         "${AUDIO_IN[@]}" \
@@ -316,7 +367,7 @@ run_ffmpeg() {
         -b:v "${VIDEO_KBIT}k" -maxrate "${VIDEO_KBIT}k" -bufsize "$(( VIDEO_KBIT * 2 ))k" \
         -g $(( FPS * 2 )) -keyint_min "$FPS" \
         -af "aresample=async=1,volume=${MUSIC_VOLUME}" -c:a aac -b:a "$AUDIO_BITRATE" -ar 44100 -ac 2 \
-        "${OUT[@]}" > >(progress_writer) &
+        "${OUT[@]}" > >(progress_writer) 2> >(if [ $TEST_MODE = 1 ]; then cat >&2; else ffmpeg_messages; fi) &
     FFMPEG_PID=$!
     wait "$FFMPEG_PID"
 }
@@ -328,9 +379,10 @@ if [ $TEST_MODE = 1 ]; then
     exit 0
 fi
 
-echo "Streaming ${WIDTH}x${HEIGHT}@${FPS} (${OUTPUT_SIZE:-native}) to YouTube..."
+log info "Streaming ${WIDTH}x${HEIGHT}@${FPS} (${OUTPUT_SIZE:-native}, $X264_PRESET, $VIDEO_BITRATE) to YouTube"
 while true; do
     run_ffmpeg
-    echo "ffmpeg exited, restarting stream in 2 seconds..."
+    code=$?
+    log warn "ffmpeg exited (code $code), restarting the encoder in 2 seconds: YouTube sees a short interruption"
     sleep 2
 done

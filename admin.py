@@ -22,6 +22,7 @@ from urllib.parse import urlencode
 from peewee import fn
 
 import config
+import eventlog
 from models import User
 from models.user import PERMANENT_BLOCK_SECONDS, purge_user
 
@@ -145,10 +146,27 @@ def _log_path() -> Path:
     return path if path.is_absolute() else config.BASE_DIR / path
 
 
+AUDIT_WORDS = {'ban': 'banned', 'unban': 'unbanned', 'purge': 'removed the votes of',
+               'maintenance_on': 'started maintenance', 'maintenance_off': 'ended maintenance',
+               'stress_on': 'started a stress test', 'stress_off': 'stopped the stress test'}
+
+
 def audit(actor: str, action: str, **details) -> None:
     entry = {'time': _now().isoformat(timespec='seconds'), 'actor': actor, 'action': action, **details}
     with open(_log_path(), 'a', encoding='utf-8') as f:
         f.write(json.dumps(entry, ensure_ascii=False) + '\n')
+    # also in the main log, so the panel's log shows admin actions next to what they caused
+    text = f'{actor} {AUDIT_WORDS.get(action, action)}'
+    if details.get('username'):
+        text += f' {details["username"]}'
+    extra = [str(details[k]) for k in ('duration', 'until', 'rates') if details.get(k)]
+    if details.get('purged_votes'):
+        extra.append(f'{details["purged_votes"]} votes removed')
+    if extra:
+        text += f' ({", ".join(extra)})'
+    if details.get('reason'):
+        text += f': {details["reason"]}'
+    eventlog.info('admin', text, action=action, **{k: v for k, v in details.items() if v is not None})
 
 
 def recent_actions(limit: int = 50) -> list[dict]:
@@ -384,6 +402,8 @@ def maintenance_command(state: str, actor: str, reason: str = '', until: str | N
         raise AdminError('state must be on, off or status')
     if state == 'off':
         return set_maintenance(False, actor, reason)
+    if until and for_:
+        raise AdminError('Give either a duration (for) or an end time (until), not both.')
     end = parse_until(until, for_)
     if pause_votes and not end:
         raise AdminError('Pausing votes needs an end time (--for / --until), so they can never stay off by accident.')

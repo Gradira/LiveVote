@@ -12,17 +12,50 @@ capped at MAX_PUBLIC_VIEWERS; the stream's own local browser is always accepted.
 shared until something changes, so a wave of reconnecting viewers costs one build, not one per viewer.
 """
 import asyncio
+import collections
 import json
+import time
 
 import websockets
 
 import config
+import eventlog
 from chat import message_text
 from game import process_chat_message
 from reports import gen_status_report
 
 
 SERVER_BUSY = 1013  # WebSocket close code "try again later", the page waits longer before reconnecting
+SUMMARY_EVERY_S = 60
+IGNORED_LINES_PER_MINUTE = 20   # single "ignored vote" lines; beyond that (a spammer) they are only counted
+FULL_WARNING_EVERY_S = 300
+IGNORED_REASONS = {'paused': 'votes are paused (maintenance)', 'cooldown': 'cooldown',
+                   'banned': 'user is banned'}
+
+
+class VoteStats:
+    """What the chat did during the last minute, written to the log as one summary line."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.messages = 0
+        self.counted = collections.Counter()   # alpha2 -> votes
+        self.ignored = collections.Counter()   # reason -> votes
+        self.ignored_lines = 0
+
+    def summary(self) -> str | None:
+        if not self.messages and not self.ignored:
+            return None
+        total = sum(self.counted.values())
+        text = f'Last minute: {self.messages} chat messages, {total} votes counted'
+        if total:
+            text += ' (' + ', '.join(f'{c} {n}' for c, n in self.counted.most_common(5)) + \
+                    (', ...' if len(self.counted) > 5 else '') + ')'
+        if self.ignored:
+            text += ', ' + ', '.join(f'{n} ignored: {IGNORED_REASONS.get(r, r)}' for r, n in self.ignored.items())
+        return text
 
 
 def _encode(report: dict) -> str:
@@ -46,7 +79,9 @@ class WebsocketServer:
         self.clients: set = set()
         self.public: set = set()
         self._status: str | None = None  # encoded status report, None = stale
-        self._logged_public = 0
+        self.stats = VoteStats()
+        self.health = None
+        self._full_warned = 0.0
         self.admin_api = None  # created in run(): it writes the local CLI's token file
 
     def invalidate_status(self) -> None:
@@ -77,13 +112,17 @@ class WebsocketServer:
             return
         public = is_public(websocket)
         if public and len(self.public) >= self.max_public:
+            if time.monotonic() - self._full_warned > FULL_WARNING_EVERY_S:
+                self._full_warned = time.monotonic()
+                eventlog.warn('web', f'Website full: {self.max_public} viewers (MAX_PUBLIC_VIEWERS), new viewers are '
+                                     f'turned away')
             await websocket.close(SERVER_BUSY, 'too many viewers, try again later')
             return
         self.clients.add(websocket)
         if public:
-            self.public.add(websocket)  # counted, logged once per status interval (see periodic_status_report)
+            self.public.add(websocket)  # counted, in the health line every 15 minutes
         else:
-            print(f'Local client connected ({len(self.clients) - len(self.public)} local)')
+            eventlog.info('web', f'Stream page connected ({len(self.clients) - len(self.public)} local)')
         try:
             await websocket.send(self.status_message())
             await websocket.wait_closed()
@@ -91,19 +130,29 @@ class WebsocketServer:
             self.clients.discard(websocket)
             self.public.discard(websocket)
             if not public:
-                print(f'Local client disconnected ({len(self.clients) - len(self.public)} local)')
+                eventlog.info('web', f'Stream page disconnected ({len(self.clients) - len(self.public)} local)')
 
     async def process_chat(self):
         """Consumes chat messages one at a time (keeps DB writes strictly ordered)."""
         while True:
             c = await self.queue.get()
+            self.stats.messages += 1
+
+            def ignored(reason, alpha2, c=c):
+                self.stats.ignored[reason] += 1
+                if self.stats.ignored_lines < IGNORED_LINES_PER_MINUTE:
+                    self.stats.ignored_lines += 1
+                    eventlog.info('votes', f'Ignored vote by {c.author.name} for {alpha2}: '
+                                           f'{IGNORED_REASONS.get(reason, reason)}',
+                                  user=c.author.name, user_id=c.author.channelId, country=alpha2, reason=reason)
             try:
-                report = process_chat_message(c.author, message_text(c))
+                report = process_chat_message(c.author, message_text(c), ignored=ignored)
             except Exception as e:
-                print(f'Error while processing message {c.message!r} by {c.author.name}: {type(e).__name__}: {e}')
+                eventlog.error('votes', f'Could not process the message {c.message!r} by {c.author.name}: '
+                                        f'{type(e).__name__}: {e}', exc=e)
                 continue
             if report is not None:
-                print(f'Vote: {c.author.name} -> {report["vote"]["country"]["alpha2"]}')
+                self.stats.counted[report['vote']['country']['alpha2']] += 1
                 self.invalidate_status()
                 self.broadcast(report)
 
@@ -114,14 +163,27 @@ class WebsocketServer:
             try:
                 maintenance_status()  # ends a scheduled maintenance whose time is up (removes the switch, logs it)
             except Exception as e:
-                print(f'Error while checking maintenance: {type(e).__name__}: {e}')
+                eventlog.error('system', f'Could not check maintenance: {type(e).__name__}: {e}', exc=e)
             try:
                 self.broadcast_status()
             except Exception as e:
-                print(f'Error while building status report: {type(e).__name__}: {e}')
-            if len(self.public) != self._logged_public:
-                self._logged_public = len(self.public)
-                print(f'Public viewers: {self._logged_public}')
+                eventlog.error('system', f'Could not build the status report: {type(e).__name__}: {e}', exc=e)
+
+    async def periodic_minute(self):
+        """Once a minute: the chat summary and the machine's health."""
+        from health import Health
+        self.health = Health(viewers=lambda: len(self.public))
+        while True:
+            try:
+                await asyncio.to_thread(self.health.check)  # vcgencmd may take a moment: not on the event loop
+            except Exception as e:
+                eventlog.error('health', f'Health check failed: {type(e).__name__}: {e}', exc=e)
+            await asyncio.sleep(SUMMARY_EVERY_S)
+            text = self.stats.summary()
+            if text:
+                eventlog.info('votes', text, messages=self.stats.messages, counted=dict(self.stats.counted),
+                              ignored=dict(self.stats.ignored))
+            self.stats.reset()
 
     def serve(self):
         # Viewers never send anything: tiny incoming limits keep a misbehaving client from costing memory.
@@ -131,5 +193,5 @@ class WebsocketServer:
         from admin_api import AdminAPI  # here, not at import: tests build servers without the admin API
         self.admin_api = AdminAPI(self)
         async with self.serve():
-            print(f'WebSocket server listening on ws://{self.host}:{self.port}')
-            await asyncio.gather(self.process_chat(), self.periodic_status_report())
+            eventlog.info('system', f'WebSocket server listening on ws://{self.host}:{self.port}')
+            await asyncio.gather(self.process_chat(), self.periodic_status_report(), self.periodic_minute())

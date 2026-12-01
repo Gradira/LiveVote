@@ -5,7 +5,7 @@ which also repairs it after manual edits such as redacting votes).
 """
 from peewee import fn
 
-from models import db, Vote, CountryCache, Country
+from models import db, Vote, CountryCache
 
 
 def recalc_cache() -> None:

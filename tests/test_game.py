@@ -7,15 +7,19 @@ import datetime
 import json
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
 os.environ['DB_ENGINE'] = 'sqlite'
 os.environ['SQLITE_PATH'] = ':memory:'
+os.environ['LOG_FILE'] = os.path.join(tempfile.mkdtemp(), 'livevote.log')  # never the real log
+# nor the real maintenance switch (on the Pi a running maintenance would pause every test vote)
+os.environ['MAINTENANCE_FILE'] = os.path.join(tempfile.mkdtemp(), 'maintenance.flag')
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from models import db, ALL_MODELS, Country, CountryCache, User, Vote, Event, to_dict  # noqa: E402
+from models import db, Country, CountryCache, User, Vote, Event  # noqa: E402
 from models.event import compute_power_milestones  # noqa: E402
 from models.user import AmbiguousUser, block_user, get_user, purge_user, rank_users  # noqa: E402
 from models.settings import get_setting, set_setting  # noqa: E402

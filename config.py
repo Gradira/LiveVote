@@ -52,6 +52,11 @@ MAX_PUBLIC_VIEWERS = int(_get('MAX_PUBLIC_VIEWERS', '1000'))
 # Admin panel logins, "name:token" pairs separated by commas; create a token with `livevote-admin new-token`.
 # The name shows up in the audit log. Empty = the admin panel can't log in (CLI and bot still work).
 ADMIN_TOKENS = _get('ADMIN_TOKENS', '')
+# The log shown in the admin panel (eventlog.py), shared with stream.sh (same .env key). Rotated at LOG_MAX_MB, at most
+# LOG_FILES files are kept (5 x 5 MB: months of normal operation).
+LOG_FILE = _get('LOG_FILE', 'logs/livevote.log')
+LOG_MAX_MB = float(_get('LOG_MAX_MB', '5'))
+LOG_FILES = int(_get('LOG_FILES', '5'))
 ADMIN_LOG = _get('ADMIN_LOG', 'admin.log')                    # audit log, one JSON line per action
 MAINTENANCE_FILE = _get('MAINTENANCE_FILE', 'maintenance.flag')  # must match stream.sh (same .env key)
 PAGE_OVERRIDE_FILE = _get('PAGE_OVERRIDE_FILE', 'page.override')   # stream.sh shows this local URL instead (stress test)

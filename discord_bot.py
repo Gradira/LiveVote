@@ -18,6 +18,7 @@ from discord import app_commands
 
 import admin
 import config
+import eventlog
 from admin_api import latest_votes, status_summary
 
 BLUE, RED, GREEN, YELLOW = 0x256ABF, 0xD64545, 0x1BAF7A, 0xEDA100
@@ -87,7 +88,7 @@ class AdminBot(discord.Client):
             await self.tree.sync()
 
     async def on_ready(self):
-        print(f'Discord bot online as {self.user} ({len(config.DISCORD_ADMIN_IDS)} trusted users)')
+        eventlog.info('discord', f'Discord bot online as {self.user} ({len(config.DISCORD_ADMIN_IDS)} trusted users)')
 
     def resync(self):
         if self.server:
@@ -101,7 +102,7 @@ class AdminBot(discord.Client):
             channel = channel or await self.fetch_channel(config.DISCORD_LOG_CHANNEL_ID)
             await channel.send(text, embed=embed)
         except discord.DiscordException as e:
-            print(f'Discord: could not post to the log channel: {e}')
+            eventlog.warn('discord', f'Could not post to the Discord log channel: {e}')
 
     async def act(self, interaction: discord.Interaction, action, color: int, edit: bool = False):
         """Runs an admin action, replies (privately), resyncs the stream and posts to the log channel."""
@@ -245,15 +246,15 @@ class AdminBot(discord.Client):
 async def run_bot(server=None) -> None:
     """Runs until cancelled. A wrong token or a Discord outage is reported, never fatal for the backend."""
     if not config.DISCORD_ADMIN_IDS:
-        print('Discord bot: DISCORD_ADMIN_IDS is empty, nobody could use it. Not starting.')
+        eventlog.warn('discord', 'DISCORD_ADMIN_IDS is empty, nobody could use the Discord bot. Not starting it.')
         return
     bot = AdminBot(server)
     try:
         await bot.start(config.DISCORD_TOKEN)
     except discord.LoginFailure:
-        print('Discord bot: login failed, check DISCORD_TOKEN.')
+        eventlog.error('discord', 'Discord bot login failed, check DISCORD_TOKEN')
     except Exception as e:
-        print(f'Discord bot stopped: {type(e).__name__}: {e}')
+        eventlog.error('discord', f'Discord bot stopped: {type(e).__name__}: {e}', exc=e)
     finally:
         if not bot.is_closed():
             await bot.close()

@@ -11,6 +11,9 @@ from unittest import mock
 
 os.environ['DB_ENGINE'] = 'sqlite'
 os.environ['SQLITE_PATH'] = ':memory:'
+os.environ['LOG_FILE'] = os.path.join(tempfile.mkdtemp(), 'livevote.log')  # never the real log
+# nor the real maintenance switch (on the Pi a running maintenance would pause every test vote)
+os.environ['MAINTENANCE_FILE'] = os.path.join(tempfile.mkdtemp(), 'maintenance.flag')
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import export_stats  # noqa: E402
