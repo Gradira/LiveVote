@@ -1,39 +1,91 @@
+<div align="center">
+
+<img src="docs/images/icon.svg" width="96" alt="Gradira">
+
 # LiveVote
 
-A 24/7 YouTube livestream where viewers vote for countries through the live chat. Typing a country code such as `DE`
-in the chat gives that country points; the stream shows a live leaderboard of all 249 countries, a world map shaded by
-points, top users, the latest votes and milestone events.
+**A 24/7 YouTube livestream where the chat votes for countries, live.**
 
-The project has two parts:
+Type a country code like `DE` in the chat, watch your country climb the leaderboard of all 249 countries,
+see your vote fly onto the world map, level up, and celebrate milestones together.
 
-| Repository | Role |
-|---|---|
-| **LiveVote** (this folder) | Python backend: reads the YouTube chat, stores votes in a database, pushes updates over a WebSocket. It also holds the streaming scripts. |
-| **LiveVoteWeb** (sibling folder `../LiveVoteWeb`) | Static web page (HTML/CSS/JS) that displays the game. It is rendered in a browser and captured as the video of the stream. |
+[![Live website](https://img.shields.io/badge/live-live.gradira.net-eda100)](https://live.gradira.net) [![YouTube](https://img.shields.io/badge/YouTube-@Gradira-FF0000?logo=youtube&logoColor=white)](https://www.youtube.com/@Gradira) ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white) ![Raspberry Pi](https://img.shields.io/badge/runs%20on-Raspberry%20Pi%205-A22846?logo=raspberrypi&logoColor=white)
+
+</div>
+
+<p align="center">
+  <img src="docs/images/stream.jpg" alt="The LiveVote stream: leaderboard of 249 countries, world map, top users, latest votes and events">
+  <br><sub>The stream as viewers see it (1920 × 1080, demo data)</sub>
+</p>
+
+## Highlights
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/images/map.gif" alt="Votes flying onto the world map">
+      <br><b>🗺️ Every vote lands on the map</b><br>
+      Pop-ups show who voted, their flag flies into the country, and the camera follows where the chat is busiest.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/images/new-leader.jpg" alt="New leader announcement">
+      <br><b>👑 Races and new leaders</b><br>
+      Overtakes are announced in the ticker; a new #1 gets a crown, its flag over the map and confetti in its colours.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/images/milestone.jpg" alt="100,000 points milestone with confetti">
+      <br><b>🎉 Milestones</b><br>
+      1,000 / 10,000 / 100,000 points and user levels, celebrated by size, up to confetti over the whole stream.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/images/countdown.jpg" alt="Maintenance countdown">
+      <br><b>⏳ Scheduled maintenance</b><br>
+      A countdown on the stream (up to 31 days, e.g. until a launch), votes paused, switches back by itself.
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="docs/images/admin-panel.jpg" alt="LiveVote admin panel" width="900">
+  <br><b>🛡️ Moderation from anywhere</b>: web admin panel, Discord bot for trusted moderators, and a command line tool.
+  Ban, unban or purge spammers, start maintenance, see the audit log.
+</p>
+
+**Also inside:** levels and top users with avatars · flag-emoji votes · anti-spam cooldown · a 24/7 stream from a
+single Raspberry Pi 5 with a fallback picture if anything crashes · public website through a Cloudflare tunnel ·
+nightly CSV statistics to Google Drive · a stress-test mode and frame-drop measurement for the stream.
 
 ## How it works
 
-```
- YouTube live chat
-        │  pytchat (polling, background thread)
-        ▼
- ┌──────────────── LiveVote backend (main.py) ────────────────┐
- │ chat.py ─► queue ─► game.py: parse vote, update totals,    │
- │                     create milestone events ──► database   │
- │ web_socket.py: ws://127.0.0.1:6789                         │
- │   "status" (full state, on connect + every 60 s)           │
- │   "update" (one vote + its events)                         │
- └──────────────────────────────┬─────────────────────────────┘
-                                ▼
- LiveVoteWeb page (http://127.0.0.1:8080, served by server.sh)
-                                │ shown by Chromium in kiosk mode on a virtual
-                                ▼ screen (Xvfb), all started by stream.sh
- ffmpeg: grab screen + music.mp3 ─► H.264/AAC ─► RTMP ─► YouTube
+LiveVote is two repositories:
+
+| Repository | Role |
+|---|---|
+| **[LiveVote](https://github.com/Gradira/LiveVote)** (this one) | Python backend: reads the YouTube chat, counts votes in a database, pushes updates over a WebSocket. Also the streaming scripts, admin tools and Raspberry Pi setup. |
+| **[LiveVoteWeb](https://github.com/Gradira/LiveVoteWeb)** | The page (HTML / CSS / JS) that shows the game. A browser renders it and that picture becomes the video of the stream; the same page is the public website. |
+
+```mermaid
+flowchart LR
+    chat["💬 YouTube live chat"] -->|pytchat| backend["⚙️ LiveVote backend<br/>Python · SQLite"]
+    backend -->|WebSocket| page["🖥️ LiveVoteWeb page"]
+    page --> chromium["Chromium on a<br/>virtual screen (Xvfb)"]
+    chromium --> ffmpeg["ffmpeg<br/>H.264 + music"]
+    ffmpeg -->|RTMP| yt["📺 YouTube stream"]
+    yt -. viewers vote .-> chat
+    page -. same page .-> web["🌐 live.gradira.net"]
+    admin["🛡️ Admin tools<br/>CLI · Discord · web panel"] --> backend
 ```
 
 The stream reads its own chat: viewers watch the page, vote in the chat, and see the result a few seconds later.
 
-### Game rules
+**Documentation:** [Game rules](#game-rules) · [Code map](#code-map) · [Quick start](#quick-start-any-linux-machine-no-youtube-needed) ·
+[Raspberry Pi 5](#running-on-a-raspberry-pi-5) · [Public website](#public-website-cloudflare-tunnel) ·
+[Statistics export](#statistics-export-csv-google-drive) · [Configuration](#configuration-env) ·
+[Admin tools](#admin-tools) · [Troubleshooting](#troubleshooting)
+
+## Game rules
 
 - **Vote:** any chat message that *starts* with a valid 2-letter ISO country code votes for that country,
   in any case, whatever follows: `DE`, `de`, `jp12`, `fr132`, `DE lets go`. Viewers often append characters,
@@ -48,7 +100,7 @@ The stream reads its own chat: viewers watch the page, vote in the chat, and see
   that appears in "Latest Events".
 - **Blocking:** votes of blocked users are stored but marked `redacted` and don't count.
 
-### Code map
+## Code map
 
 | File | Purpose |
 |---|---|
@@ -71,6 +123,7 @@ The stream reads its own chat: viewers watch the page, vote in the chat, and see
 | `migrate.py` | Upgrades an existing database (idempotent) |
 | `reset_db.py` | Deletes all data (asks for confirmation) |
 | `stream.sh` | Xvfb + Chromium + ffmpeg → YouTube |
+| `monitor.py` | Live load monitor for the streaming machine: CPU, Chromium, ffmpeg, encoder speed, temperature, throttling |
 | `install_pi.sh`, `deploy/` | Raspberry Pi setup and systemd services |
 | `requirements.txt` / `requirements.lock` | allowed dependency ranges / exact tested versions (the Pi installs from the lock file) |
 | `tests/` | Unit and end-to-end tests |
