@@ -14,11 +14,26 @@
 	@ws path /ws
 	reverse_proxy @ws 127.0.0.1:6789
 
+	# Admin panel (/admin/) and its API (/admin/ws, token login, see admin_api.py)
+	@adminws path /admin/ws
+	reverse_proxy @adminws 127.0.0.1:6789
+	@admin path /admin /admin/*
+	header @admin {
+		Cache-Control "no-store"
+		X-Frame-Options "DENY"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		Content-Security-Policy "default-src 'self'; img-src 'self' https: data:; connect-src 'self' wss: ws:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+	}
+
 	# Caching. Cloudflare honours these headers, so after the first visitor the map and flags (~2.5 MB) come from
 	# Cloudflare's cache instead of the home connection. Scripts/styles may change on updates: 5 minutes.
 	@media path /media/*
 	header @media Cache-Control "public, max-age=86400"
-	@code path *.js *.css
+	@code {
+		path *.js *.css
+		not path /admin/*
+	}
 	header @code Cache-Control "public, max-age=300"
 	@page path / /index.html
 	header @page Cache-Control "no-cache"

@@ -31,6 +31,11 @@ if [ ! -f .env ]; then
     echo "Created .env from .env.example - edit it (YT_VIDEO_ID, YT_STREAM_KEY, database)."
 fi
 
+echo "== Admin tool"
+chmod +x livevote-admin
+sudo ln -sf "$BACKEND_DIR/livevote-admin" /usr/local/bin/livevote-admin
+echo "livevote-admin installed (try: livevote-admin status)"
+
 echo "== Web server config"
 sudo mkdir -p /etc/livevote
 sed -e "s|@WEB_DIR@|$WEB_DIR|g" deploy/Caddyfile | sudo tee /etc/livevote/Caddyfile >/dev/null
@@ -54,4 +59,5 @@ Done. Next steps:
   4. sudo systemctl start livevote-backend livevote-web livevote-stream
      journalctl -fu livevote-stream # logs
   5. (optional) public website: see "Public website" in README.md
+  6. (optional) admin panel login / Discord bot: see "Admin tools" in README.md
 MSG

@@ -29,3 +29,9 @@ hidden_cursor
 a.py
 exports/
 shorts/**/*.mp4
+
+# admin tools: maintenance switch for stream.sh, audit log of admin actions
+maintenance.flag
+admin.log
+.admin_cli_token
+page.override

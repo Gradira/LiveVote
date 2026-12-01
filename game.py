@@ -8,6 +8,7 @@ import math
 from peewee import fn
 
 import config
+from admin import votes_paused
 from cache import recalc_cache
 from models import db, ALL_MODELS, Country, CountryCache, Event, User, Vote
 from models.country import seed_countries
@@ -74,6 +75,8 @@ def process_chat_message(author, message: str, timestamp: datetime.datetime | No
     """
     alpha2 = parse_vote(message)
     if alpha2 is None or not _is_country(alpha2):
+        return None
+    if votes_paused():  # scheduled maintenance: votes are not counted (and not stored)
         return None
     country = Country.select(Country, CountryCache).join(CountryCache).where(Country.alpha2 == alpha2).get()
     now = timestamp or datetime.datetime.now()

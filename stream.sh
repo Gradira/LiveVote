@@ -9,6 +9,16 @@
 #   ./stream.sh          stream to YouTube (needs YT_STREAM_KEY in .env), restarts pieces that die
 #   ./stream.sh --test   encode 60 s (TEST_SECONDS=n for another length) into stream_test.flv instead and report whether the Pi keeps up
 #
+# Maintenance mode: while the file MAINTENANCE_FILE (default: maintenance.flag next to this script) exists, the browser
+# is stopped and the stream shows the fallback picture; ffmpeg keeps streaming, so YouTube sees no interruption. The
+# browser starts again within a second after the file is removed. A scheduled maintenance (with an end time) shows the
+# countdown page maintenance.html instead of the picture, and ends by itself at that time. Switch it with `livevote-admin maintenance on|off`,
+# the Discord bot or the admin panel (or simply create/delete the file).
+#
+# Page override: while the file PAGE_OVERRIDE_FILE (default: page.override) holds a local URL, the browser shows that
+# page instead of PAGE_URL, e.g. the offline stress test (`livevote-admin stress ...`). Like maintenance mode it only
+# restarts the browser, so the YouTube broadcast keeps running. Only 127.0.0.1 / localhost addresses are accepted.
+#
 # Every setting below can be overridden in .env or the environment.
 # The Raspberry Pi 5 has no hardware H.264 encoder, so encoding is done in software (libx264). 1080p30 with
 # preset "veryfast" fits on a Pi 5; if --test reports speed < 1.0x, see "Tuning" in README.md.
@@ -19,7 +29,7 @@ cd "$(dirname "$0")"
 # Read settings from .env WITHOUT executing it: `source .env` ran the file as bash code, so a `$` or backtick in
 # e.g. DB_PASSWD was expanded/executed. Only the keys below are read; real environment variables take precedence.
 STREAM_KEYS="YT_STREAM_KEY PAGE_URL WIDTH HEIGHT FPS OUTPUT_SIZE X264_PRESET VIDEO_BITRATE AUDIO_BITRATE MUSIC
-             MUSIC_VOLUME DISPLAY_NUM RTMP_URL EXTRA_CHROMIUM_FLAGS CHROMIUM BANNER"
+             MUSIC_VOLUME DISPLAY_NUM RTMP_URL EXTRA_CHROMIUM_FLAGS CHROMIUM BANNER MAINTENANCE_FILE PAGE_OVERRIDE_FILE"
 load_env() {
     [ -f .env ] || return 0
     local line key value
@@ -54,6 +64,10 @@ MUSIC_VOLUME="${MUSIC_VOLUME:-1.0}"
 DISPLAY_NUM="${DISPLAY_NUM:-99}"
 RTMP_URL="${RTMP_URL:-rtmp://a.rtmp.youtube.com/live2}"
 EXTRA_CHROMIUM_FLAGS="${EXTRA_CHROMIUM_FLAGS:-}"
+MAINTENANCE_FILE="${MAINTENANCE_FILE:-maintenance.flag}"   # relative paths: relative to this directory
+PAGE_OVERRIDE_FILE="${PAGE_OVERRIDE_FILE:-page.override}"
+# ffmpeg's live fps/speed for monitor.py: one tiny file in RAM, overwritten twice a second (no SD card writes)
+PROGRESS_FILE="/dev/shm/livevote-ffmpeg-progress"
 
 # bitrate in kbit/s from "4000k", "4.5M" or "4000000"
 to_kbit() {
@@ -74,13 +88,20 @@ fi
 for cmd in Xvfb ffmpeg; do
     command -v "$cmd" >/dev/null || { echo "Error: $cmd is not installed (see install_pi.sh)" >&2; exit 1; }
 done
-# CHROMIUM=/path/to/browser to choose one; Google Chrome works too (handy for testing on a PC)
-CHROMIUM="${CHROMIUM:-$(command -v chromium || command -v chromium-browser || command -v google-chrome || true)}"
+# CHROMIUM=/path/to/browser to choose one; Google Chrome works too (handy for testing on a PC).
+# On Debian / Raspberry Pi OS the chromium program itself is used, not the /usr/bin/chromium wrapper: the wrapper adds
+# the flags in /etc/chromium.d, among them --force-renderer-accessibility (keeps an accessibility tree in sync with
+# every change of the constantly animating page) and GPU rasterization settings that don't apply inside Xvfb.
+CHROMIUM="${CHROMIUM:-$( [ -x /usr/lib/chromium/chromium ] && echo /usr/lib/chromium/chromium ||
+    command -v chromium || command -v chromium-browser || command -v google-chrome || true)}"
 [ -n "$CHROMIUM" ] || { echo "Error: chromium is not installed (see install_pi.sh)" >&2; exit 1; }
 
 export DISPLAY=":${DISPLAY_NUM}"
+# Chromium must draw into Xvfb: started from a desktop session it otherwise picks Wayland and opens its window there
+unset WAYLAND_DISPLAY
 PROFILE_DIR="$(mktemp -d /tmp/livevote-chromium.XXXXXX)"
 PIDS=()
+FFMPEG_PID=""  # set before the cleanup trap: an early exit (e.g. display in use) must not trip `set -u`
 
 BROWSER_LOOP=""
 
@@ -105,6 +126,7 @@ cleanup() {
     pkill -P $$ 2>/dev/null
     wait 2>/dev/null
     rm -rf "$PROFILE_DIR"
+    rm -f "$PROGRESS_FILE"
 }
 trap cleanup EXIT
 trap 'exit 0' INT TERM
@@ -158,38 +180,88 @@ fi
 echo "Waiting for the page at $PAGE_URL ..."
 for _ in $(seq 60); do curl -sf -o /dev/null "$PAGE_URL" && break; sleep 1; done
 
-SEP='?'; [[ "$PAGE_URL" == *\?* ]] && SEP='&'
 (
     # On Ctrl+C / stop the signal also hits Chromium: leave instead of "restarting" it during shutdown
     trap 'exit 0' INT TERM
     exec 2>/dev/null  # no bash "Killed" notices with Chromium's whole command line when it crashes
+    # off | banner | countdown. A scheduled maintenance whose end has passed counts as off (the backend removes the file
+    # and logs the end; if the backend is down, the stream still switches back on time).
+    maintenance_state() {
+        [ -f "$MAINTENANCE_FILE" ] || { echo off; return; }
+        local until
+        until="$(grep -o '"until": *"[^"]*"' "$MAINTENANCE_FILE" | sed 's/.*: *"//; s/"$//')"
+        [ -z "$until" ] && { echo banner; return; }
+        if [ "$(date +%s)" -ge "$(date -d "$until" +%s 2>/dev/null || echo 0)" ]; then
+            echo off
+            return
+        fi
+        echo countdown
+    }
+    # the page to show: the countdown during a scheduled maintenance, else the override file's local URL, else PAGE_URL
+    page_url() {
+        local url=""
+        if [ "$(maintenance_state)" = countdown ]; then
+            local base="${PAGE_URL%%\?*}"
+            echo "${base%/*}/maintenance.html?$(grep -o '"page_query": *"[^"]*"' "$MAINTENANCE_FILE" | sed 's/.*: *"//; s/"$//')"
+            return
+        fi
+        [ -s "$PAGE_OVERRIDE_FILE" ] && url="$(head -n 1 "$PAGE_OVERRIDE_FILE" | tr -d '\r\n ')"
+        case "$url" in
+            http://127.0.0.1[:/]*|http://localhost[:/]*) echo "$url" ;;
+            *) echo "$PAGE_URL" ;;
+        esac
+    }
+    stop_browser() {
+        pkill -TERM -f -- "--user-data-dir=$PROFILE_DIR"
+        for _ in 1 2 3 4 5 6; do pgrep -f -- "--user-data-dir=$PROFILE_DIR" >/dev/null || return 0; sleep 0.5; done
+        pkill -KILL -f -- "--user-data-dir=$PROFILE_DIR"
+    }
     while true; do
+        if [ "$(maintenance_state)" = banner ]; then
+            echo "Maintenance mode: browser stopped, streaming the fallback picture (until $MAINTENANCE_FILE is removed)"
+            while [ "$(maintenance_state)" = banner ]; do sleep 1; done
+            echo "Maintenance mode ended, starting the browser"
+        fi
         # Only start the browser when the page answers: Chromium shows its "site can't be reached" page forever if
         # the web server is down at that moment (no retry in kiosk mode). Meanwhile the stream shows the banner.
+        url="$(page_url)"
+        [ "$url" != "$PAGE_URL" ] && echo "Page override: showing $url"
         waited=0
-        until curl -sf -o /dev/null --max-time 5 "$PAGE_URL"; do
-            [ $waited = 0 ] && echo "Page not reachable at $PAGE_URL, showing the fallback picture until it is..."
+        until [ "$(maintenance_state)" = banner ] || [ "$(page_url)" != "$url" ] || curl -sf -o /dev/null --max-time 5 "$url"; do
+            [ $waited = 0 ] && echo "Page not reachable at $url, showing the fallback picture until it is..."
             waited=1
             sleep 3
         done
+        [ "$(maintenance_state)" = banner ] || [ "$(page_url)" != "$url" ] && continue
         [ $waited = 1 ] && echo "Page reachable again, starting the browser"
+        sep='?'; [[ "$url" == *\?* ]] && sep='&'
         # fresh profile on every start: no "restore pages?" prompt or half-written state after a crash
         rm -rf "$PROFILE_DIR" && mkdir -p "$PROFILE_DIR"
         # --disable-gpu: there is no GPU inside Xvfb; Chromium's plain software compositor is cheaper than emulating
         # a GPU (SwiftShader). The background/occlusion flags stop Chromium from throttling an "invisible" window.
         # shellcheck disable=SC2086
         "$CHROMIUM" \
-            --kiosk --app="${PAGE_URL}${SEP}fps=${FPS}" \
+            --kiosk --app="${url}${sep}fps=${FPS}" \
             --window-position=0,0 --window-size="${WIDTH},${HEIGHT}" --force-device-scale-factor=1 \
             --user-data-dir="$PROFILE_DIR" \
             --no-first-run --no-default-browser-check --noerrdialogs --disable-infobars --disable-session-crashed-bubble \
             --disable-features=Translate,MediaRouter --disable-component-update --password-store=basic \
-            --disable-gpu --hide-scrollbars \
+            --disable-gpu --hide-scrollbars --ozone-platform=x11 \
             --disable-background-timer-throttling --disable-renderer-backgrounding \
             --disable-backgrounding-occluded-windows \
             $EXTRA_CHROMIUM_FLAGS \
             >/dev/null 2>&1 &
-        wait $!
+        browser=$!
+        # wait for Chromium to exit, checking every second for maintenance mode or a different page
+        while kill -0 "$browser" 2>/dev/null; do
+            if [ "$(maintenance_state)" = banner ] || [ "$(page_url)" != "$url" ]; then
+                stop_browser
+                break
+            fi
+            sleep 1
+        done
+        wait "$browser" 2>/dev/null
+        [ "$(maintenance_state)" = banner ] || [ "$(page_url)" != "$url" ] && continue
         echo "Chromium exited, restarting in 2 seconds..."
         sleep 2
     done
@@ -217,13 +289,24 @@ else
     OUT=(-rw_timeout 15000000 -flvflags no_duration_filesize -f flv "${RTMP_URL}/${YT_STREAM_KEY}")
 fi
 
-FFMPEG_PID=""
 
 # ffmpeg runs in the background and the script waits with the `wait` builtin: a trapped signal (Ctrl+C, kill)
 # interrupts `wait` at once, whereas a foreground ffmpeg would postpone the signal until ffmpeg ends on its own
 # (in live mode: never). -nostdin: a background ffmpeg must not read the terminal.
+# Keeps only the latest values of ffmpeg's -progress output (key=value lines, a block every ~0.5 s).
+progress_writer() {
+    local key value frame="" out=""
+    while IFS='=' read -r key value; do
+        case "$key" in
+            frame) frame="$value" ;;
+            out_time_us) out="$value" ;;
+            progress) printf 'frame=%s out_us=%s at_ms=%s\n' "$frame" "$out" "$(date +%s%3N)" > "$PROGRESS_FILE" 2>/dev/null ;;
+        esac
+    done
+}
+
 run_ffmpeg() {
-    ffmpeg -nostdin -hide_banner -loglevel warning -stats \
+    ffmpeg -nostdin -hide_banner -loglevel warning -stats -progress pipe:1 \
         -thread_queue_size 1024 -f x11grab -draw_mouse 0 -framerate "$FPS" \
         -video_size "${WIDTH}x${HEIGHT}" -i "${DISPLAY}.0+0,0" \
         "${AUDIO_IN[@]}" \
@@ -233,7 +316,7 @@ run_ffmpeg() {
         -b:v "${VIDEO_KBIT}k" -maxrate "${VIDEO_KBIT}k" -bufsize "$(( VIDEO_KBIT * 2 ))k" \
         -g $(( FPS * 2 )) -keyint_min "$FPS" \
         -af "aresample=async=1,volume=${MUSIC_VOLUME}" -c:a aac -b:a "$AUDIO_BITRATE" -ar 44100 -ac 2 \
-        "${OUT[@]}" &
+        "${OUT[@]}" > >(progress_writer) &
     FFMPEG_PID=$!
     wait "$FFMPEG_PID"
 }

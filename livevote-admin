@@ -1,0 +1,4 @@
+#!/bin/bash
+# LiveVote admin tool, see admin_cli.py (install_pi.sh links it to /usr/local/bin/livevote-admin).
+DIR="$(dirname "$(readlink -f "$0")")"
+exec "$DIR/.venv/bin/python" "$DIR/admin_cli.py" "$@"

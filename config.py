@@ -47,3 +47,18 @@ EXPORT_RCLONE_REMOTE = _get('EXPORT_RCLONE_REMOTE')  # e.g. "gdrive:LiveVote Sta
 
 # Public viewers through the Cloudflare tunnel at most; the stream's own browser is always let in.
 MAX_PUBLIC_VIEWERS = int(_get('MAX_PUBLIC_VIEWERS', '1000'))
+
+# --- Admin tools (admin.py: livevote-admin CLI, Discord bot, admin panel) ----
+# Admin panel logins, "name:token" pairs separated by commas; create a token with `livevote-admin new-token`.
+# The name shows up in the audit log. Empty = the admin panel can't log in (CLI and bot still work).
+ADMIN_TOKENS = _get('ADMIN_TOKENS', '')
+ADMIN_LOG = _get('ADMIN_LOG', 'admin.log')                    # audit log, one JSON line per action
+MAINTENANCE_FILE = _get('MAINTENANCE_FILE', 'maintenance.flag')  # must match stream.sh (same .env key)
+PAGE_OVERRIDE_FILE = _get('PAGE_OVERRIDE_FILE', 'page.override')   # stream.sh shows this local URL instead (stress test)
+PAGE_URL = _get('PAGE_URL', 'http://127.0.0.1:8080/')             # the page stream.sh shows (same .env key)
+# Discord bot (optional, runs inside the backend): bot token, the user ids allowed to use it, and the server whose
+# slash commands should appear at once (without it, Discord takes up to an hour to show new commands everywhere).
+DISCORD_TOKEN = _get('DISCORD_TOKEN')
+DISCORD_ADMIN_IDS = {int(x) for x in (_get('DISCORD_ADMIN_IDS', '') or '').replace(' ', '').split(',') if x.isdigit()}
+DISCORD_GUILD_ID = int(_get('DISCORD_GUILD_ID', '0') or 0)
+DISCORD_LOG_CHANNEL_ID = int(_get('DISCORD_LOG_CHANNEL_ID', '0') or 0)  # optional: post every admin action here

@@ -1,6 +1,8 @@
 """
 WebSocket server feeding the LiveVoteWeb page.
 
+Path /admin/ws is the admin API instead (admin_api.py: admin panel, CLI), with token login.
+
 Messages (JSON, server -> client only):
     {"type": "status", ...}  full state; sent on connect and every STATUS_INTERVAL seconds (self-healing resync)
     {"type": "update", ...}  one accepted vote plus the milestone events it triggered
@@ -45,6 +47,7 @@ class WebsocketServer:
         self.public: set = set()
         self._status: str | None = None  # encoded status report, None = stale
         self._logged_public = 0
+        self.admin_api = None  # created in run(): it writes the local CLI's token file
 
     def invalidate_status(self) -> None:
         self._status = None
@@ -67,6 +70,11 @@ class WebsocketServer:
             self.broadcast(self.status_message())
 
     async def handler(self, websocket):
+        path = (getattr(getattr(websocket, 'request', None), 'path', '') or '').split('?')[0].rstrip('/')
+        if path.endswith('/admin/ws'):
+            if self.admin_api:
+                await self.admin_api.handle(websocket)
+            return
         public = is_public(websocket)
         if public and len(self.public) >= self.max_public:
             await websocket.close(SERVER_BUSY, 'too many viewers, try again later')
@@ -100,8 +108,13 @@ class WebsocketServer:
                 self.broadcast(report)
 
     async def periodic_status_report(self):
+        from admin import maintenance_status
         while True:
             await asyncio.sleep(self.status_interval)
+            try:
+                maintenance_status()  # ends a scheduled maintenance whose time is up (removes the switch, logs it)
+            except Exception as e:
+                print(f'Error while checking maintenance: {type(e).__name__}: {e}')
             try:
                 self.broadcast_status()
             except Exception as e:
@@ -115,6 +128,8 @@ class WebsocketServer:
         return websockets.serve(self.handler, self.host, self.port, max_size=4096, max_queue=4)
 
     async def run(self):
+        from admin_api import AdminAPI  # here, not at import: tests build servers without the admin API
+        self.admin_api = AdminAPI(self)
         async with self.serve():
             print(f'WebSocket server listening on ws://{self.host}:{self.port}')
             await asyncio.gather(self.process_chat(), self.periodic_status_report())

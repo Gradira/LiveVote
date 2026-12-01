@@ -40,6 +40,12 @@ async def run(use_cli: bool, simulate: float = 0) -> None:
         tasks.append(asyncio.create_task(CLIClient(stop, on_change=server.broadcast_status).run()))
     if simulate:
         tasks.append(asyncio.create_task(simulate_chat(queue, simulate)))
+    if config.DISCORD_TOKEN:
+        try:
+            from discord_bot import run_bot
+            tasks.append(asyncio.create_task(run_bot(server)))
+        except ImportError:
+            print('WARNING: DISCORD_TOKEN is set but discord.py is not installed (pip install -r requirements.lock)')
     stopper = asyncio.create_task(stop.wait())
 
     # Stop when asked to, or when the server crashes (a finished CLI just means stdin closed).

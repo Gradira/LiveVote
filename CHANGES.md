@@ -1,3 +1,72 @@
+# Multi-day maintenance
+
+- Scheduled maintenance can last up to 31 days (was 7) and end on a given day: `--until "Saturday 17:00 UTC"` (the next
+  Saturday), `--until "2026-12-05 17:00 UTC"` or `--for 3d`; the admin panel has a date field next to the UTC time, the
+  Discord bot's `until` takes the same formats. Confirmations name both times ("... = Sat 17:00 UTC (in 4 d 2 h)").
+  The countdown page is unchanged. 67 backend tests.
+
+# Scheduled maintenance with countdown
+
+- `livevote-admin maintenance on --for 2h | --until 18:30 [--message ...] [--keep-votes]`, the same in the admin panel
+  (duration, message, checkbox) and the Discord bot (`duration`, `until`, `message`, `keep_votes`).
+- The stream shows `maintenance.html`: logo, countdown, restart time in UTC, optional message, "votes are paused".
+- Votes are paused during a scheduled maintenance (ignored, not stored), unless `--keep-votes`; pausing without an end
+  time is refused, so votes can't stay off by accident. Plain maintenance (no timer) is unchanged.
+- Ends by itself at the set time: `stream.sh` switches back even while the backend is down; the backend removes the
+  switch file and logs the end (`actor: timer`). 66 backend tests (4 new).
+- The header shows "Last vote: –" when there are no votes (after a database reset it kept the old age).
+
+# Map colours (community poll) and stream fixes
+
+- **Map: grey to white in 5 steps** (poll option C) instead of blue; countries without votes stay visible as dark land
+  (the original smooth grey made them disappear into the background). Legend and the vote pulse ring follow.
+- **Performance (measured on the YouTube stream with a frame clock, `?framemarker=1`)**: the rank animation no longer
+  reads the layout of all 249 rows (positions come from the grid; only the climber and up to 6 passed rows slide),
+  points are shown at once instead of counting up at 10 fps, Latest Votes / Events only fill the one new row per vote,
+  and map anchors are 4x cheaper. Chromium is started without Raspberry Pi OS's wrapper flags (accessibility tree,
+  GPU rasterization). Together 30-40% fewer stalled frames under load; the Pi is still not fully smooth (software
+  compositing at 1080p in Xvfb is the remaining limit).
+- `stream.sh`: Chromium is forced onto the virtual X display (`--ozone-platform=x11`); started from a Wayland desktop it
+  opened its window on the desktop instead and the test recording showed only the banner.
+- Page override switch for `stream.sh` (`page.override`) and `livevote-admin stress on|off|status`: staged offline
+  stress test on the live stream without interrupting the broadcast; `monitor.py` shows CPU, temperature, throttling and
+  encoder speed live.
+
+# Admin tools, maintenance mode, offline simulation
+
+- **Maintenance mode**: while `maintenance.flag` exists, `stream.sh` stops the browser and streams the fallback
+  picture (ffmpeg keeps running, YouTube viewers stay connected); the browser restarts within a second after it's
+  removed. Switchable from all admin tools, or by creating/deleting the file.
+- **Admin tools**, all using one shared layer (`admin.py`): ban (timed or permanent, optionally purging earlier
+  votes), unban, purge, user search by name / channel id / channel URL, latest votes incl. uncounted ones, banned
+  list, maintenance, and an audit log (`admin.log`) of who did what.
+  - `livevote-admin` CLI (linked into `/usr/local/bin` by `install_pi.sh`): goes through the running backend (stream
+    updates at once, local token file), or straight to the database when the backend is down.
+  - Discord bot (`discord_bot.py`, optional, inside the backend): `/lv` slash commands for the Discord user ids in
+    `DISCORD_ADMIN_IDS`, user autocomplete, private replies, confirmation before purging, optional log channel.
+  - Admin panel (LiveVoteWeb `admin/`, served at `/admin/`): token login (`ADMIN_TOKENS`, one per person), maintenance
+    switch, live status, user search with ban/unban/purge, latest votes (click a name to manage the user), banned
+    users, audit log. Works on phones. Caddy adds strict security headers and never caches it.
+  - Admin API (`admin_api.py`): WebSocket `/admin/ws` on the backend; 256-bit tokens, 2 s penalty per wrong login.
+- **`?simulate=N` on the page**: offline busy-chat simulation (no backend, any database ignored) for capability
+  tests, with `&warmup=SECONDS` of history played instantly. Same rules and message format as the backend.
+- New dependency: `discord.py` (pinned with its dependencies in `requirements.lock`; `audioop-lts` on Python 3.13).
+- Tests: 20 backend tests for the admin tools (actions, API incl. a real WebSocket login, CLI, bot commands with
+  simulated Discord interactions), 5 page tests for the simulation (incl. feeding it through the page's state code).
+
+# Layout fixes
+
+- Heading: the Gradira logo is the vector graphic `media/logo.svg` instead of the 𝒢 character (which depended on the
+  font); the gaps before and after "by" are equal.
+- Ranks in one column: the points rank and the vote rank (in brackets) are fixed-width, centred columns with digits of
+  equal width; medals replace 1-3 as in Top Users. Top Users ranks are centred too.
+- ▲n / NEW is a chip on the flag's corner instead of text after the rank (it shifted everything behind it).
+- The floating "+100" sits over the flag on a dark pill (it covered the vote count on the right).
+- Top Users: rank and level badge are centred on the row (they sat on the text baseline: badge ~4 px too high).
+- Latest Events: names no longer fade out when they fit. The name column was only as wide as the text, so the fade
+  always covered the last letters; the row is now a flex line where the name fills the rest of the width.
+- Header: a gap after "Total:" (it sat in a fixed 20% column narrower than the word).
+
 # Smooth scrolling column
 
 - **The scrolling 4th column (rank 61+) moved unevenly on the stream.** At 40 px/s and 30 fps it moved 1.33 px per

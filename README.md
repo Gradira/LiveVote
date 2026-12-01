@@ -61,7 +61,11 @@ The stream reads its own chat: viewers watch the page, vote in the chat, and see
 | `simulator.py` | Fake chat for `--simulate` (weighted countries, generated avatars) |
 | `web_socket.py` | WebSocket server and broadcasting |
 | `export_stats.py` | Nightly CSV statistics export + Google Drive upload |
-| `cli.py` | Admin console (`status`, `block`, `unblock`, `quit`) |
+| `admin.py` | Admin actions shared by all admin tools: find users, ban/unban/purge, maintenance mode, audit log |
+| `admin_api.py` | Admin API for the panel and the CLI (WebSocket `/admin/ws`, token login) |
+| `admin_cli.py`, `livevote-admin` | Command line admin tool (see "Admin tools") |
+| `discord_bot.py` | Optional Discord bot for trusted moderators (`/lv …` slash commands) |
+| `cli.py` | Interactive console when `main.py` runs in a terminal (`status`, `block`, `unblock`, `purge`, `quit`) |
 | `cache.py` | Rebuilds the per-country totals (`CountryCache`) from all votes, run on every start |
 | `models/` | Database models (peewee) and queries |
 | `migrate.py` | Upgrades an existing database (idempotent) |
@@ -298,26 +302,125 @@ See `.env.example`. Never commit `.env`; it holds the stream key and the databas
 | `EXPORT_RCLONE_REMOTE` | | rclone destination for the upload, e.g. `gdrive:LiveVote Stats`; empty = local files only |
 | `MAX_PUBLIC_VIEWERS` | `1000` | maximum simultaneous visitors of the public website; the stream's own browser is always let in |
 | `STATUS_INTERVAL` | `60` | seconds between full resyncs to the page. Keep it well below 150: the page treats 150 s without data as a dead connection and reconnects |
+| `ADMIN_TOKENS` | | admin panel logins, `name:token` pairs separated by commas (`livevote-admin new-token <name>`) |
+| `ADMIN_LOG` | `admin.log` | audit log of admin actions (one JSON line each) |
+| `MAINTENANCE_FILE` | `maintenance.flag` | the maintenance switch; read by `stream.sh` and the admin tools |
+| `DISCORD_TOKEN`, `DISCORD_ADMIN_IDS`, `DISCORD_GUILD_ID`, `DISCORD_LOG_CHANNEL_ID` | | Discord bot, see "Admin tools" |
 
 The page connects to `ws://<host it was loaded from>:6789`. Override that with `?ws=ws://host:port` in the page URL.
 
-## Administration
+## Admin tools
 
-When you start `main.py` by hand in a terminal, it opens an admin console:
+Three ways to moderate, all doing the same things through `admin.py`:
 
+| | where | for |
+|---|---|---|
+| `livevote-admin` | a terminal on the Pi (ssh) | you; works even when the backend is down |
+| Discord bot | your Discord server, `/lv …` | trusted moderators, from anywhere |
+| Admin panel | `https://<your site>/admin/` | you and moderators, from a browser or phone |
+
+What they can do:
+
+- **Ban / unban** a chat user: their votes are still stored but stop counting (for a time like `2h`, `7d`, or
+  permanently). Optionally **purge**: also remove the effect of every vote they cast so far (points come off the
+  countries, their level resets). Users are found by display name, channel id (`UC…`) or channel URL; if several
+  users share a name, the tools list their channel ids.
+- **Maintenance mode**: the stream stops showing the page and shows the fallback picture (`banner.png`) until you end
+  it. ffmpeg keeps streaming, so YouTube viewers stay connected. Use it when you work on the Pi or the page.
+- **Look around**: latest votes (also the uncounted ones of banned users, the quickest way to spot a spammer),
+  banned users, status, and the **audit log** of every admin action with who did it (`admin.log`).
+
+Bans and purges show on the stream immediately (the backend resyncs the page). Maintenance takes effect within a
+second.
+
+### Maintenance mode
+
+```bash
+livevote-admin maintenance on --reason "updating the page"
+livevote-admin maintenance off
 ```
-status                  full status report as JSON
-block <name> [seconds]  block a user (default: permanently); their new votes stop counting
-unblock <name>
-purge <name>            remove ALL votes the user cast so far (spammers); combine with block
-quit
+
+**Scheduled maintenance** for longer work: the stream shows a countdown page (logo, time left, restart time in UTC,
+your message), votes are paused (not counted and not stored), and at the end time everything switches back by itself:
+
+```bash
+livevote-admin maintenance on --for 2h --message "Back with new features!"
+livevote-admin maintenance on --until 18:30            # Pi time; tomorrow if 18:30 has passed
+livevote-admin maintenance on --until "Saturday 17:00 UTC"   # the next Saturday; or "2026-12-05 17:00 UTC"
+livevote-admin maintenance on --for 30m --keep-votes   # countdown, but votes keep counting
 ```
 
-`<name>` is the display name. Display names aren't unique: if several users share one, the console lists their
-channel ids, and you use the id (`UC…`) instead. Block, unblock and purge update the stream immediately.
+Running `maintenance on` again changes the settings (e.g. a new end time); `maintenance off` ends it early. The same
+options are in the admin panel (duration, message, "keep counting votes") and the Discord bot
+(`/lv maintenance on duration:2h message:...`). At most 31 days; the countdown shows the days on a line above the time ("4 Days", then "02:01:51").
 
-Under systemd there is no console. To use it, stop the service and run
-`.venv/bin/python main.py` in a terminal (for example inside `tmux`).
+The switch is the file `maintenance.flag` next to `stream.sh` (`MAINTENANCE_FILE`): while it exists, `stream.sh`
+stops the browser (or, when it holds an end time, shows `maintenance.html` with the countdown); when it's removed or the
+end time has passed, the browser shows the page again. The end works even while the backend is down; the backend
+removes the file and logs the end (`actor: timer`) within a minute. So even without any tool, `touch maintenance.flag` /
+`rm maintenance.flag` in the LiveVote folder does the same.
+
+### Command line: `livevote-admin`
+
+Installed by `install_pi.sh` (a link in `/usr/local/bin`). Run it as the user that runs the backend.
+
+```bash
+livevote-admin status
+livevote-admin find "part of a name"
+livevote-admin latest 30
+livevote-admin ban "Some Name" 7d --reason spam     # no duration = permanent
+livevote-admin ban UCxxxxxxxxxxxxxxxxxxxxxx --purge  # channel id; --purge also removes their earlier votes
+livevote-admin unban "Some Name"
+livevote-admin purge "Some Name"
+livevote-admin banned
+livevote-admin log
+```
+
+While the backend runs, the CLI talks to it (it logs in with a token the backend writes to `.admin_cli_token` at
+every start, readable only by your user), so the stream updates at once. When the backend is stopped, the CLI changes
+the database directly and says so.
+
+### Discord bot
+
+The bot runs inside the backend (no extra service) and only answers the Discord users you list.
+
+1. https://discord.com/developers/applications → **New Application** → **Bot** → **Reset Token**, copy it into
+   `.env` as `DISCORD_TOKEN`. The bot needs no privileged intents.
+2. **OAuth2 → URL Generator**: scopes `bot` and `applications.commands`, no permissions needed (add *Send Messages* if
+   you use a log channel). Open the generated URL and add the bot to your server.
+3. In Discord: *Settings → Advanced → Developer Mode* on. Right-click each trusted moderator → *Copy User ID*; put
+   them into `DISCORD_ADMIN_IDS` (comma-separated). Right-click your server → *Copy Server ID* → `DISCORD_GUILD_ID`
+   (commands then appear at once; without it, Discord can take up to an hour). Optional: a channel id as
+   `DISCORD_LOG_CHANNEL_ID`, and every action is posted there.
+4. `sudo systemctl restart livevote-backend`; the log shows `Discord bot online as …`.
+
+Commands (replies are only visible to whoever used them; the user field autocompletes from the database):
+`/lv ban user [duration] [purge] [reason]`, `/lv unban`, `/lv purge` (asks for confirmation), `/lv find`,
+`/lv latest`, `/lv banned`, `/lv maintenance on|off|status`, `/lv status`, `/lv log`. Everyone else gets
+"not allowed". To remove a moderator, delete their id and restart the backend.
+
+### Admin panel
+
+A page at `/admin/` of the website (files in LiveVoteWeb `admin/`), served by the same Caddy; its API is the
+backend's `/admin/ws`.
+
+1. `livevote-admin new-token alice` prints a line like `alice:Xy3…`. Add it to `ADMIN_TOKENS` in `.env`
+   (comma-separated for several people), then `sudo systemctl restart livevote-backend`.
+2. Open `https://<your site>/admin/` and log in with the part after the colon. Give each person their own token: the
+   name shows up in the audit log, and removing their entry (plus a backend restart) locks them out.
+
+Tokens are 256-bit random strings; every wrong login costs 2 seconds and closes the connection. The panel sends no
+referrer, can't be embedded in other sites and isn't cached. For an extra lock in front of it, Cloudflare Zero Trust
+(free) can require a login for `/admin*` before anyone even reaches the page (Access → Applications → Self-hosted,
+path `admin`).
+
+Local test: start the backend, `../LiveVoteWeb/server.sh`, open `http://127.0.0.1:8080/admin/` (the panel finds the
+backend on port 6789 by itself).
+
+### Console
+
+When you start `main.py` by hand in a terminal, it also opens the old interactive console (`status`,
+`block <name> [seconds]`, `unblock`, `purge`, `quit`). Under systemd there is no console; use `livevote-admin`.
 
 ## Troubleshooting
 
